@@ -2101,6 +2101,11 @@ nd)
         then
             return false
         end
+        local txOk, txDeleting = pcall(P.txAdminGrants, owner, 'vehicle-delete')
+        if txOk and txDeleting == true then
+            logPlayerDev(owner, 'vehicle removal not judged: txAdmin delete vehicle')
+            return false
+        end
         P.recordCheatIncident(owner, pos, victim)
         lane.restoreHijackedVehicle(record.snapshot, owner, record.driver, record.driverAt, record.driverEpoch)
         local reason = ('Deleted a vehicle player %s sat in %dms earlier from %.0fm away'):format(
@@ -2621,6 +2626,7 @@ nd)
             return true
         end
         logPlayerDev(sender, ('unattributed object: model=%s %s'):format(tostring(model), detail))
+        pcall(WailsSessionSecurityPrivate.shadowClientCreation, sender, 'object', model)
         ban(sender, 'SpawnObject', ('Player tried to spawn object (V255): %s'):format(tostring(model)))
         return true
     end

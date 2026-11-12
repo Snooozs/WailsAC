@@ -6203,7 +6203,7 @@ assert.match(
 // client re-sends a finding that keeps firing, and ingress.js names the case apart for this.
 assert.match(
   evidenceTransportRetryBlock,
-  /logOnlyTransportFaults = \{\s*detection_report_rate_exceeded = true,\s*screenshot_rate_exceeded = true,\s*ingame_admin_rate_exceeded = true,\s*installed_holder_rate_exceeded = true,\s*\}/,
+  /logOnlyTransportFaults = \{\s*detection_report_rate_exceeded = true,\s*screenshot_rate_exceeded = true,\s*ingame_admin_rate_exceeded = true,\s*installed_holder_rate_exceeded = true,\s*installed_intent_rate_exceeded = true,\s*\}/,
   "only the over-budget detection report, player screenshot and in-game admin request may be log-only at the transport violation handler",
 );
 assert.match(

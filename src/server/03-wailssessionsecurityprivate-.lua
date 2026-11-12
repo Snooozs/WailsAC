@@ -918,6 +918,7 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.installedPersistentStates[src] = nil
     WailsSessionSecurityPrivate.actionTrails[src] = nil
     WailsSessionSecurityPrivate.clientHolderMirror[src] = nil
+    WailsSessionSecurityPrivate.announcedIntents[src] = nil
     WailsSessionSecurityPrivate.txAdminStates[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
     WailsSessionSecurityPrivate.victimHistory[src] = nil

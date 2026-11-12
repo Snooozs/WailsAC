@@ -1056,6 +1056,11 @@ secureMessageHandlers.installed_holder = function(src, body)
     WailsSessionSecurityPrivate.noteClientHolder(src, body)
 end
 
+secureMessageHandlers.installed_intent = function(src, body)
+    if not allowRequest(src, 'installedintent') or type(body) ~= 'table' then return end
+    WailsSessionSecurityPrivate.noteAnnouncedIntent(src, body)
+end
+
 secureMessageHandlers.ped_identity = function(src, body)
     if not allowRequest(src, 'pedidentity') or type(body) ~= 'table' then return end
     local sequence = tonumber(body.seq)

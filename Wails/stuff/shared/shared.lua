@@ -2758,6 +2758,68 @@ if not isServer then
         return steady('ApplyForceToEntity', clientPed(entity), 1)
     end, hookArgument.yes)
 
+    -- A script acting on another player's ped, or creating a networked entity, tells Wails which resource
+    -- did it: at most one announcement per native and target (or model) in 250 ms, never for the own ped
+    -- and never from code the provenance check does not explain.
+    local announceSeen, announceCount = {}, 0
+    local function announce(nativeName, value)
+        if not wailsRuntimeExportsReady then return end
+        if originalType(value) == 'string' then value = GetHashKey(value) end
+        if originalType(value) ~= 'number' then return end
+        local key = nativeName .. ':' .. value
+        local now = originalGetGameTimer()
+        local last = announceSeen[key]
+        if last and now >= last and now - last < 250 then return end
+        if not last then
+            if announceCount >= 256 then announceSeen, announceCount = {}, 0 end
+            announceCount = announceCount + 1
+        end
+        announceSeen[key] = now
+        if originalType(clientCallerProvenance) == 'function' then
+            local callerOk, finding = originalPcall(clientCallerProvenance, nativeName, false)
+            if not callerOk or finding ~= nil then return end
+        end
+        pcall(function()
+            originalExports.Wails:AnnounceInstalledIntent(nativeName, value)
+        end)
+    end
+    local function foreignPlayerServerId(entity)
+        if not entity or entity == 0 or entity == PlayerPedId() or not IsPedAPlayer(entity) then return nil end
+        local player = NetworkGetPlayerIndexFromPed(entity)
+        if originalType(player) ~= 'number' or player < 0 then return nil end
+        local serverId = GetPlayerServerId(player)
+        return originalType(serverId) == 'number' and serverId > 0 and serverId or nil
+    end
+    for _, nativeName in ipairs({
+        'ClearPedTasksImmediately', 'ClearPedTasks', 'RemoveWeaponFromPed', 'RemoveAllPedWeapons', 'GiveWeaponToPed',
+    }) do
+        local original = _G[nativeName]
+        if not guardOnly and originalType(original) == 'function' then
+            _G[nativeName] = function(entity, ...)
+                local targetOk, target = originalPcall(foreignPlayerServerId, entity)
+                if targetOk and target then originalPcall(announce, nativeName, target) end
+                return original(entity, ...)
+            end
+        end
+    end
+    local function networked(flag) return flag == true or flag == 1 end
+    for nativeName, networkedModel in pairs({
+        CreateVehicle = function(model, _, _, _, _, isNetwork) return networked(isNetwork) and model or nil end,
+        CreatePed = function(_, model, _, _, _, _, isNetwork) return networked(isNetwork) and model or nil end,
+        CreatePedInsideVehicle = function(_, _, model, _, isNetwork) return networked(isNetwork) and model or nil end,
+        CreateObject = function(model, _, _, _, isNetwork) return networked(isNetwork) and model or nil end,
+        CreateObjectNoOffset = function(model, _, _, _, isNetwork) return networked(isNetwork) and model or nil end,
+    }) do
+        local original = _G[nativeName]
+        if not guardOnly and originalType(original) == 'function' then
+            _G[nativeName] = function(...)
+                local modelOk, model = originalPcall(networkedModel, ...)
+                if modelOk and model then originalPcall(announce, nativeName, model) end
+                return original(...)
+            end
+        end
+    end
+
     local vehicleTuningGuardEnabled = false
     local vehicleTuningGuardNatives = {
         SetVehicleModKit = false, SetVehicleMod = false, ToggleVehicleMod = false, SetVehicleColours = false,

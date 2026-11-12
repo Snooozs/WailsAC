@@ -371,11 +371,32 @@ for _, entry in ipairs(devLogs) do
     if entry.message:find('unknown menu action', 1, true) then unknownLogs = unknownLogs + 1 end
 end
 check('unknown action logged once', unknownLogs, 1)
-for _, action in ipairs({ 'freezePlayer', 'deleteVehicle', 'clearArea', 'drunkEffect', 'setOnFire', 'wildAttack', 'announcement' }) do
+for _, action in ipairs({ 'freezePlayer', 'clearArea', 'drunkEffect', 'setOnFire', 'wildAttack', 'announcement' }) do
     menu(5, action, true, 7)
 end
 check('ignored actions give no state', P.txAdminStates[5], nil)
 check('ignored actions give the target no state', P.txAdminStates[7], nil)
+
+-- 16b. delete vehicle: its own key for the removal lane, never a grant category
+reset()
+check('no delete window at start', P.txAdminGrants(5, 'vehicle-delete'), false)
+menu(5, 'deleteVehicle', false)
+check('a denied delete opens nothing', P.txAdminGrants(5, 'vehicle-delete'), false)
+menu(5, 'deleteVehicle', true)
+check('delete vehicle opens its window', P.txAdminGrants(5, 'vehicle-delete'), true)
+for _, action in ipairs({ 'movement', 'protection', 'appearance', 'camera', 'vehicle', 'entity', 'weapon', 'resource' }) do
+    check('delete vehicle is no ' .. action .. ' grant', grant(5, action), false)
+end
+check('delete vehicle excuses no client report', window(5, 'AntiVehicleHijack'), false)
+check('another admin has no window', P.txAdminGrants(7, 'vehicle-delete'), false)
+clock = clock + 8000
+check('the delete window closes', P.txAdminGrants(5, 'vehicle-delete'), false)
+menu(5, 'deleteVehicle', true)
+P.ENFORCE_TXADMIN_BRIDGE = false
+check('not enforced: no delete window', P.txAdminGrants(5, 'vehicle-delete'), false)
+P.ENFORCE_TXADMIN_BRIDGE = true
+P.connectionEpochs[5] = 2
+check('a reconnect ends the delete window', P.txAdminGrants(5, 'vehicle-delete'), false)
 
 -- 17. the switch: off means log only
 reset()
@@ -544,6 +565,9 @@ assert.equal(noClipRow.withTxAdmin, 1);
 assert.match(formatBanContext(rows), /NoClip: [0-9]+ bans, [0-9]+ with script context/);
 
 const mutations = [
+  ["delete vehicle becomes a vehicle grant",
+    "        P.txAdminWindow(target, 'vehicle-delete', limits.deleteMs)",
+    "        P.txAdminWindow(target, 'vehicle', limits.deleteMs)"],
   ["an action txAdmin denied still counts",
     "if acts ~= true or allowed ~= true then return false end",
     "if acts ~= true then return false end"],
@@ -616,5 +640,8 @@ for (const [label, from, to] of mutations) {
 assert.match(shippedServer, /WailsSessionSecurityPrivate\.ENFORCE_TXADMIN_BRIDGE = true/);
 const modeActions = between(shippedServer, "WailsSessionSecurityPrivate.txAdminModeActions = {", "WailsSessionSecurityPrivate.txAdminKnownActions = {");
 assert.doesNotMatch(modeActions, /weapon|entity|resource|ui\b|voice|tutorial/);
+
+// The removal lane asks for the delete window before it judges, and survives a harness without the bridge.
+assert.match(shippedServer, /local txOk, txDeleting = pcall\(P\.txAdminGrants, owner, 'vehicle-delete'\)\s*if txOk and txDeleting == true then[\s\S]{0,160}return false\s*end\s*P\.recordCheatIncident\(owner, pos, victim\)/);
 
 console.log(`txAdmin bridge and script action trail (real Lua VM): PASS (${cases} cases, ${caught} mutations caught)`);

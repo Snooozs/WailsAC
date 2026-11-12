@@ -1287,6 +1287,7 @@
         serverLaneState.clipJudged[src] = nil
         WailsSessionSecurityPrivate.clientSprintWitnesses[src] = nil
         WailsSessionSecurityPrivate.clientHolderMirror[src] = nil
+        WailsSessionSecurityPrivate.announcedIntents[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
         trustedMovement[src] = nil
@@ -2682,8 +2683,10 @@
         if not sender or not activeFor(sender, 'AntiClearTasks') then return end
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
+        if WailsSessionSecurityPrivate.consumeForeignTargetIntent(sender, 'tasks', owner) then return end
         CancelEvent()
-        ban(sender, 'AntiClearTasks', 'Player tried to clear tasks (V211)')
+        local function judge() ban(sender, 'AntiClearTasks', 'Player tried to clear tasks (V211)') end
+        if not WailsSessionSecurityPrivate.deferForeignTargetVerdict(sender, 'tasks', owner, judge) then judge() end
     end)
 
     AddEventHandler('givePedScriptedTaskEvent', function(sender, data)
@@ -2761,8 +2764,12 @@
         if not activeFor(sender, 'GiveWeapon') then return end
         owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
+        if WailsSessionSecurityPrivate.consumeForeignTargetIntent(sender, 'give-weapon', owner) then return end
         CancelEvent()
-        ban(sender, 'GiveWeapon', ('Player tried to give weapon (V216): %s'):format(tostring(data.weaponType)))
+        local function judge()
+            ban(sender, 'GiveWeapon', ('Player tried to give weapon (V216): %s'):format(tostring(data.weaponType)))
+        end
+        if not WailsSessionSecurityPrivate.deferForeignTargetVerdict(sender, 'give-weapon', owner, judge) then judge() end
     end)
 
     local function handleRemoveWeapon(sender, data)
@@ -2771,8 +2778,10 @@
         if not sender or not activeFor(sender, 'AntiRemoveWeapons') then return end
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
+        if WailsSessionSecurityPrivate.consumeForeignTargetIntent(sender, 'remove-weapon', owner) then return end
         CancelEvent()
-        ban(sender, 'AntiRemoveWeapons', 'Player tried to remove weapons (V217)')
+        local function judge() ban(sender, 'AntiRemoveWeapons', 'Player tried to remove weapons (V217)') end
+        if not WailsSessionSecurityPrivate.deferForeignTargetVerdict(sender, 'remove-weapon', owner, judge) then judge() end
     end
     AddEventHandler('removeWeaponEvent', handleRemoveWeapon)
     AddEventHandler('removeAllWeaponsEvent', handleRemoveWeapon)

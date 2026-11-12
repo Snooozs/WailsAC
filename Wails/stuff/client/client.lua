@@ -14747,6 +14747,55 @@ end)
         return sent == true
     end)
 
+    -- BEGIN announced intents
+    -- A script acting on another player's ped, or creating a networked entity, is announced to the server
+    -- with the resource that did it. The value is the target's server id or the model hash.
+    Trusted.AnnouncedIntentNatives = {
+        ClearPedTasksImmediately = 'tasks', ClearPedTasks = 'tasks',
+        RemoveWeaponFromPed = 'remove-weapon', RemoveAllPedWeapons = 'remove-weapon',
+        GiveWeaponToPed = 'give-weapon',
+        CreateVehicle = 'vehicle', CreatePed = 'ped', CreatePedInsideVehicle = 'ped',
+        CreateObject = 'object', CreateObjectNoOffset = 'object',
+    }
+    Trusted.AnnouncedCreationKinds = { vehicle = true, ped = true, object = true }
+    Trusted.announcedIntentBudget = { startedAt = nil, count = 0 }
+    function Trusted.announcedIntentPayload(resource, nativeName, value, now)
+        local kind = Trusted.AnnouncedIntentNatives[nativeName]
+        if kind == nil or Trusted.type(resource) ~= 'string' or #resource > 64
+            or Trusted.type(value) ~= 'number' or value ~= value or value ~= Trusted.math.floor(value)
+        then
+            return nil
+        end
+        local payload
+        if Trusted.AnnouncedCreationKinds[kind] == true then
+            if Trusted.math.abs(value) > 4294967295 then return nil end
+            payload = { resource = resource, kind = 'create', entity = kind, model = value % 4294967296 }
+        else
+            if value < 1 or value > 65535 then return nil end
+            payload = { resource = resource, kind = kind, target = value }
+        end
+        local budget = Trusted.announcedIntentBudget
+        if budget.startedAt == nil or (now - budget.startedAt) % 4294967296 >= 10000 then
+            budget.startedAt, budget.count = now, 0
+        end
+        if budget.count >= 12 then return nil end
+        budget.count = budget.count + 1
+        return payload
+    end
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'AnnounceInstalledIntent', function(nativeName, value)
+        local resource = Trusted.managedObservationResource(nil)
+        if resource == nil then return false end
+        local payload = Trusted.announcedIntentPayload(resource, nativeName, value, privatePinnedNative('GetGameTimer')())
+        if payload == nil then return false end
+        local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+        local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
+        if runningThread then Trusted.WailsCoroutines[runningThread] = true end
+        local sent = Trusted.pcall(secureSend, 'installed_intent', payload, 'normal')
+        if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
+        return sent == true
+    end)
+    -- END announced intents
+
     Trusted.ExecutorApiNames = {
         MachoHookNative = true, MachoUnhookNative = true, MachoInjectResource = true,
         MachoInjectResource2 = true, MachoInjectResource4 = true, MachoInjectResourceRaw = true,

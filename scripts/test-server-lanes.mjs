@@ -3634,6 +3634,29 @@ parkedWorld()
 entities[900].owner = 1
 players[2] = nil
 check('a car removed after its user dropped is never judged', removeCar(900), false)
+-- A txAdmin admin who just used "delete vehicle" is not the remote deleter this lane is for.
+parkedWorld()
+entities[900].owner = 1
+clock = clock + 1000
+WailsSessionSecurityPrivate.txAdminGrants = function(target, action) return target == 1 and action == 'vehicle-delete' end
+check('a txAdmin delete is never judged', removeCar(900), false)
+check('and never bans', #bans, 0)
+parkedWorld()
+entities[900].owner = 1
+clock = clock + 1000
+WailsSessionSecurityPrivate.txAdminGrants = function(target, action) return target == 2 and action == 'vehicle-delete' end
+check('the delete window of another admin excuses nobody else', removeCar(900), true)
+WailsSessionSecurityPrivate.txAdminGrants = function(target, action) return action == 'vehicle' end
+parkedWorld()
+entities[900].owner = 1
+clock = clock + 1000
+check('a vehicle grant is not the delete window', removeCar(900), true)
+WailsSessionSecurityPrivate.txAdminGrants = function() error('bridge unavailable') end
+parkedWorld()
+entities[900].owner = 1
+clock = clock + 1000
+check('a failing bridge never excuses', removeCar(900), true)
+WailsSessionSecurityPrivate.txAdminGrants = nil
 hjWorld()
 car(900, { owner = 1, firstOwner = 1, pos = vec(0, 0, 0) })
 sit(1, 900)

@@ -222,6 +222,7 @@ end
                 and not hasEntityProvenance()
             then
                 CancelEvent()
+                pcall(WailsSessionSecurityPrivate.shadowClientCreation, sender, 'vehicle', model)
                 return ban(sender, 'SpawnVehicle', 'Player tried to spawn vehicle (V265): ' .. tostring(model))
             end
             if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogVehicleSpawnsToConsole == true then
@@ -255,6 +256,7 @@ end
                 and not hasEntityProvenance()
             then
                 CancelEvent()
+                pcall(WailsSessionSecurityPrivate.shadowClientCreation, sender, 'ped', model)
                 return ban(sender, 'SpawnPed', 'Player tried to spawn ped (V269): ' .. tostring(model))
             end
             if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogPedSpawnsToConsole == true then

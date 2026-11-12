@@ -2739,9 +2739,9 @@ deployed/getestet.
     2026-11-11); ändert ein Artifact es, greift die Brücke still nicht mehr und Staff braucht wieder die
     Bypass-Gruppe. Die Kategorien sind breiter als eine Liste benannter Detections: ein Admin im Godmode ist
     auch von den übrigen `protection`-Prüfungen ausgenommen. Ein Admin, dem das Recht mitten im Noclip entzogen
-    wird, behält den Halter bis `none` oder Disconnect. Nicht gebaut: „Fahrzeug löschen“ gegen
-    `AntiVehicleHijack` Lane 3, Freeze, ein Grant-Push an den Client für dessen Rücksetzer, und der Halter-Trail
-    aus dem Client (B0.2). Die Docs-Seite sagt dazu noch nichts (Panel-Text erst mit dem Resource-Release).
+    wird, behält den Halter bis `none` oder Disconnect. Nicht gebaut: Freeze und ein Grant-Push an den Client
+    für dessen Rücksetzer. „Fahrzeug löschen“ und der Halter-Trail aus dem Client (B0.2) sind seit 2026-11-12 da
+    (siehe „txAdmin Fahrzeug löschen“ und „Halter-Spiegel zum Server“). Die Docs-Seite sagt dazu noch nichts (Panel-Text erst mit dem Resource-Release).
   * **Prod-Zahlen als Begründung der Reihenfolge** (2026-11-11, 30 Tage): 210 Bans auf 17 Servern, 201
     aufgehoben; Teleport 25, NoClip 18, AntiLuaMenu 18, AntiCodeInjection 14, AntiReplicatedPlayerFlags 14.
   * Test: `scripts/test-txadmin-bridge.mjs` (ausgelieferte Blöcke in echter Lua-VM, 197 Fälle, 19 Mutationen).
@@ -2922,6 +2922,55 @@ deployed/getestet.
   * Test: `scripts/test-installed-state-holders.mjs` (414 Fälle, 36 Mutationen: Halter-Regeln, der Hook-Block von
     `shared.lua` in echter Lua-VM, Gleichheit der Hook-Mengen von Lua und JS, 21 Lane-Pins),
     `scripts/test-holder-mirror.mjs` (Abbildung auf die Server-Gruppen).
+- **Angekündigte Client-Intents: Fremdziel-Natives und Erzeugungen (Stand 2026-11-12, von Claude; Owner-Auftrag,
+  Detection-Logik nach Regel Nr. 2, Bausteine B6 und B5 des Plans, Freigabe vom 2026-11-11 am 2026-11-12 erneut
+  bestätigt; nur Lua-VM, nie auf einem FXServer oder Client, nicht ausgerollt).** Zweite neue Nachrichtenart
+  `installed_intent` (Vierstellenvertrag wie `installed_holder`: genau ein Sender in `client.lua`, `KIND_LIMITS`
+  1 KiB und Burst 40, `secureMessageHandlers.installed_intent`, `RATE_LIMITS.installedintent` 100/60 s; Überlauf
+  `installed_intent_rate_exceeded` ist log-only). Der Client sendet höchstens 12 pro 10 s.
+  * **Fremdziel (B6, scharf).** Ruft ein integriertes Lua-Script `ClearPedTasksImmediately`, `ClearPedTasks`,
+    `RemoveWeaponFromPed`, `RemoveAllPedWeapons` oder `GiveWeaponToPed` auf den Ped eines **anderen** Spielers,
+    meldet `shared.lua` (eigene Wrapper, nur Client, nie für den eigenen Ped oder einen NPC, höchstens einmal pro
+    Native und Ziel in 250 ms, nie aus Code, den die Herkunftsprüfung nicht erklärt) Native und Server-ID des Ziels
+    über den neuen Export `AnnounceInstalledIntent`. Der Server hält die Ankündigung 3 s (Art `tasks`,
+    `remove-weapon`, `give-weapon`, Ziel, höchstens 8 pro Sender, höchstens 16 Events pro Ankündigung).
+    `clearPedTasksEvent`, `removeWeaponEvent`/`removeAllWeaponsEvent` und `giveWeaponEvent` fragen
+    `consumeForeignTargetIntent`, bevor sie canceln. **Das Net-Event ist meist schneller als die Ankündigung:**
+    ohne Ankündigung wird das Event wie bisher sofort gecancelt, der Ban (V211, V216, V217) wartet aber 1,5 s
+    (`deferForeignTargetVerdict`, `Citizen.SetTimeout`, an die Connection-Epoch gebunden) und entfällt, wenn die
+    passende Ankündigung in dieser Zeit eintrifft. Mehrere Events derselben Art auf dasselbe Ziel ergeben einen
+    Ban. Warten schon acht Ziele, wird sofort gebannt (ein Sweep über viele Spieler wartet nicht).
+    **Folge für alle Server:** diese drei Bans kommen 1,5 s später als vorher; das Event selbst wird weiter sofort
+    gecancelt. Ein legitimes Script, dessen Ankündigung zu spät kommt, wird nicht gebannt, sein erster Aufruf wirkt
+    aber nicht (wie bisher). Schalter `WailsSessionSecurityPrivate.ENFORCE_FOREIGN_TARGET_INTENTS = true`; auf
+    `false` gilt das alte Verhalten (sofort Ban) und das Dev-Log sagt `foreign target intent would excuse …`.
+    Carry und Attach (V251 bis V254) bleiben bewusst ohne Ankündigung.
+  * **Erzeugung (B5, nur Beobachtung).** `CreateVehicle`, `CreatePed`, `CreatePedInsideVehicle`, `CreateObject`
+    und `CreateObjectNoOffset` melden dieselbe Art mit `kind = 'create'`, Entity-Art und Modell-Hash, aber nur für
+    vernetzte Erzeugungen (Netzwerk-Flag). **Kein Urteil hängt daran:** die drei Stellen des Spawn-Trios (V255,
+    V265, V269) rufen `pcall(WailsSessionSecurityPrivate.shadowClientCreation, sender, <Art>, model)` und
+    ignorieren die Antwort (der Test verlangt genau diese Form). Im Dev-Log steht `creation witness would excuse
+    <Art> <Modell> by <Resource> (not enforced)`, wenn eine Ankündigung zum Urteil gepasst hätte, und `creation
+    witness arrived N ms late for …`, wenn sie bis zu 5 s nach dem Urteil kam. Damit zeigt eine Testbox, ob ein
+    scharfer Erzeugungs-Witness überhaupt rechtzeitig käme. Das Scharfstellen ist eine eigene Änderung (es gibt
+    absichtlich keinen Schalter, den man nur umlegen müsste) und kippt den Satz „Client-Entity-Intents werden nie
+    gesendet“ aus dem Spawn-Trio-Eintrag erst dann.
+  * **Trail.** Jede Ankündigung und jede Ablehnung steht mit Herkunft `client-intent` im Aktions-Trail.
+  * **Restrisiko.** Wie beim Halter-Spiegel: wer Frames auf dem Secure-Transport senden oder Code in einer
+    integrierten Lua-Resource ausführen kann, kündigt sich selbst an und legt damit V211, V216 (fremdes Ziel) und
+    V217 für sich still. JS-Resources kündigen nichts an (kein Hook in `shared.js`): ein JS-Script, das diese
+    Natives auf andere Spieler ruft, wird nach 1,5 s gebannt wie vorher sofort.
+  * Test: `scripts/test-announced-intents.mjs` (die Blöcke aus `shared.lua`, `client.lua` und `server.lua` samt den
+    drei echten Event-Handlern in einer Lua-VM, 133 Fälle, 32 Mutationen, Vertrag über alle vier Dateien).
+- **txAdmin „Fahrzeug löschen“ (Stand 2026-11-12, Rest von B1).** Die Menü-Aktion `deleteVehicle` öffnet für den
+  Admin 8 s das Fenster `vehicle-delete`. Das ist **kein** Grant: `hasActionGrant` und
+  `hasClientReportActionWindow` fragen nie danach, nur Lane 3 von `AntiVehicleHijack` (`entityRemoved`, V294) direkt
+  vor dem Urteil, per `pcall`. Ein Fahrzeug, das ein Admin so löscht, während ein anderer Spieler kurz davor darin
+  saß, bannt den Admin nicht mehr. **Per Code gelesen, nicht gebaut:** die Client-Rücksetzer (V13/V14 setzen die
+  Position zurück, die Outfit-Lane die Kleidung) stören txAdmins Noclip voraussichtlich nicht, weil txAdmin den Ped
+  dabei einfriert und `noClipV1V15` einen eingefrorenen Ped nicht beurteilt; bestätigen kann das nur der Livetest.
+  Zeigt er das Gegenteil, braucht der Client den txAdmin-Zustand per Push. Freeze bekommt weiter keinen Halter.
+  Test: Fälle in `test-txadmin-bridge.mjs` und `test-server-lanes.mjs`.
 - **Server-autoritative Waffenpfade an bestehenden Schaltern, kein neuer Config-Key** (Begründung
   `fc3fa28`, `8054a92`, `9f55ad9`; ein additiver Schlüssel wäre der Vier-Stellen-Vertrag ohne Gewinn;
   beide Trägerschalter starten deaktiviert). **Seit 2026-09-24 bannen alle drei** (Owner-Entscheidung

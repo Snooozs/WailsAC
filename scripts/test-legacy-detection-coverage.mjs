@@ -907,6 +907,9 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     // hold (client.lua's installedAmmoHolders); it is not reported as injection.
     ...ammoWitnessNatives,
     ...stateHolderNatives,
+    // Announced when a script calls it on another player's ped (client.lua's AnnounceInstalledIntent); the
+    // own-ped form runs in loops in almost every script and is not an injection signal.
+    'ClearPedTasks',
     // The recoil setter's native hash is not verified yet, so it is not in the injection guard list. An
     // injected call still gets no holder (provenance-checked on both sides) and AntiNoRecoil judges it.
     'SetWeaponRecoilShakeAmplitude'];

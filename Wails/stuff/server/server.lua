@@ -2314,7 +2314,7 @@ WailsSessionSecurityPrivate.txAdminBoostedVehicles = {}
 WailsSessionSecurityPrivate.txAdminBoostedCount = 0
 WailsSessionSecurityPrivate.txAdminUnknownActions = {}
 WailsSessionSecurityPrivate.txAdminLimits = {
-    fallTrailMs = 30000, modeTrailMs = 3000, teleportMs = 8000, healMs = 8000, repairMs = 5000,
+    fallTrailMs = 30000, modeTrailMs = 3000, teleportMs = 8000, healMs = 8000, repairMs = 5000, deleteMs = 8000,
     spectateTrailMs = 8000, spectateSanityMs = 30000, spectateCheckMs = 2000, spectateMaxMs = 3600000,
     maxBoosted = 256,
 }
@@ -2328,8 +2328,8 @@ WailsSessionSecurityPrivate.txAdminModeActions = {
 WailsSessionSecurityPrivate.txAdminKnownActions = {
     playerModeChanged = true, teleportCoords = true, teleportWaypoint = true, teleportPlayer = true,
     summonPlayer = true, healSelf = true, healPlayer = true, vehicleRepair = true, vehicleBoost = true,
-    spectatePlayer = true,
-    healAll = false, announcement = false, clearArea = false, showPlayerIDs = false, deleteVehicle = false,
+    spectatePlayer = true, deleteVehicle = true,
+    healAll = false, announcement = false, clearArea = false, showPlayerIDs = false,
     freezePlayer = false, drunkEffect = false, setOnFire = false, wildAttack = false, spawnVehicle = false,
 }
 function WailsSessionSecurityPrivate.txAdminState(target)
@@ -2513,6 +2513,9 @@ function WailsSessionSecurityPrivate.handleTxAdminMenuAction(target, action, all
         end
     elseif action == 'vehicleRepair' then
         P.txAdminWindow(target, 'vehicle', limits.repairMs)
+    elseif action == 'deleteVehicle' then
+        -- Its own key, not a grant category: only the vehicle removal lane asks for it.
+        P.txAdminWindow(target, 'vehicle-delete', limits.deleteMs)
     elseif action == 'vehicleBoost' then
         local netId = P.currentPlayerVehicleNetworkId(target)
         local entityOk, entity = pcall(NetworkGetEntityFromNetworkId, netId or 0)
@@ -2703,6 +2706,196 @@ function WailsSessionSecurityPrivate.clientHolderExcuses(target, laneName, now, 
     return true
 end
 -- END client holder mirror
+
+-- BEGIN announced client intents
+WailsSessionSecurityPrivate.ENFORCE_FOREIGN_TARGET_INTENTS = true
+WailsSessionSecurityPrivate.announcedIntents = {}
+WailsSessionSecurityPrivate.announcedIntentLimits = {
+    intentMs = 3000, pendingMs = 1500, entries = 8, uses = 16,
+    creationMs = 5000, creations = 16, lateCreationMs = 5000,
+}
+WailsSessionSecurityPrivate.foreignTargetKinds = { tasks = true, ['remove-weapon'] = true, ['give-weapon'] = true }
+WailsSessionSecurityPrivate.clientCreationKinds = { vehicle = true, ped = true, object = true }
+
+function WailsSessionSecurityPrivate.announcedIntentState(src)
+    local P = WailsSessionSecurityPrivate
+    local epoch = P.connectionEpochs[src]
+    if epoch == nil then return nil end
+    local state = P.announcedIntents[src]
+    if type(state) ~= 'table' or state.connectionEpoch ~= epoch then
+        state = { connectionEpoch = epoch, intents = {}, pending = {}, creations = {}, verdicts = {} }
+        P.announcedIntents[src] = state
+    end
+    return state
+end
+
+function WailsSessionSecurityPrivate.noteForeignTargetIntent(src, state, resource, kind, target)
+    local P = WailsSessionSecurityPrivate
+    if type(target) ~= 'number' or target ~= math.floor(target) or target < 1 or target > 65535
+        or target == src or P.connectionEpochs[target] == nil
+    then
+        return false
+    end
+    local now = GetGameTimer()
+    local limits = P.announcedIntentLimits
+    for index = #state.intents, 1, -1 do
+        if P.timerElapsed(now, state.intents[index].at) > limits.intentMs then table.remove(state.intents, index) end
+    end
+    if #state.intents >= limits.entries then
+        pcall(P.noteScriptAction, src, 'client-intent', resource, kind, 'entity', 'budget')
+        return false
+    end
+    state.intents[#state.intents + 1] = { kind = kind, target = target, at = now, resource = resource, uses = 0 }
+    -- The net event usually arrives first: a verdict waiting for exactly this intent is withdrawn.
+    for index = #state.pending, 1, -1 do
+        local pending = state.pending[index]
+        if pending.kind == kind and pending.target == target then
+            pending.withdrawn = true
+            table.remove(state.pending, index)
+        end
+    end
+    pcall(P.noteScriptAction, src, 'client-intent', resource, kind, 'entity', 'announced')
+    logPlayerDev(src, ('foreign target intent: %s on player %d by %s'):format(kind, target, resource))
+    return true
+end
+
+function WailsSessionSecurityPrivate.noteClientCreation(src, state, resource, entityKind, model)
+    local P = WailsSessionSecurityPrivate
+    if P.clientCreationKinds[entityKind] ~= true or type(model) ~= 'number' or model ~= model
+        or model ~= math.floor(model) or math.abs(model) > 4294967295
+    then
+        return false
+    end
+    model = model % 4294967296
+    local now = GetGameTimer()
+    local limits = P.announcedIntentLimits
+    for index = #state.creations, 1, -1 do
+        if P.timerElapsed(now, state.creations[index].at) > limits.creationMs then table.remove(state.creations, index) end
+    end
+    for index = #state.verdicts, 1, -1 do
+        local verdict = state.verdicts[index]
+        local age = P.timerElapsed(now, verdict.at)
+        if age > limits.lateCreationMs then
+            table.remove(state.verdicts, index)
+        elseif verdict.entityKind == entityKind and verdict.model == model then
+            table.remove(state.verdicts, index)
+            logPlayerDev(src, ('creation witness arrived %d ms late for %s %.0f by %s'):format(
+                age, entityKind, model, resource
+            ))
+            return true
+        end
+    end
+    if #state.creations >= limits.creations then return false end
+    state.creations[#state.creations + 1] = { entityKind = entityKind, model = model, at = now, resource = resource }
+    return true
+end
+
+function WailsSessionSecurityPrivate.noteAnnouncedIntent(src, body)
+    local P = WailsSessionSecurityPrivate
+    if type(body) ~= 'table' then return false end
+    local resource, kind = body.resource, body.kind
+    if type(resource) ~= 'string' or #resource < 1 or #resource > 64 or resource:find('[^%w_.%-]')
+        or type(kind) ~= 'string'
+    then
+        return false
+    end
+    local creation = kind == 'create'
+    if not creation and P.foreignTargetKinds[kind] ~= true then return false end
+    local state = P.announcedIntentState(src)
+    if state == nil then return false end
+    if not P.isInstalledIntegrationResource(resource) then
+        pcall(P.noteScriptAction, src, 'client-intent', resource, kind, 'entity', 'not-integrated')
+        return false
+    end
+    if creation then return P.noteClientCreation(src, state, resource, body.entity, body.model) end
+    return P.noteForeignTargetIntent(src, state, resource, kind, body.target)
+end
+
+function WailsSessionSecurityPrivate.consumeForeignTargetIntent(sender, kind, target)
+    local P = WailsSessionSecurityPrivate
+    local state = P.announcedIntents[sender]
+    if state == nil then return false end
+    if state.connectionEpoch ~= P.connectionEpochs[sender] then
+        P.announcedIntents[sender] = nil
+        return false
+    end
+    local now = GetGameTimer()
+    local limits = P.announcedIntentLimits
+    for index = #state.intents, 1, -1 do
+        local intent = state.intents[index]
+        if P.timerElapsed(now, intent.at) > limits.intentMs or intent.uses >= limits.uses then
+            table.remove(state.intents, index)
+        elseif intent.kind == kind and intent.target == target
+            and P.isInstalledIntegrationResource(intent.resource)
+        then
+            if P.ENFORCE_FOREIGN_TARGET_INTENTS ~= true then
+                logPlayerDev(sender, ('foreign target intent would excuse %s on player %d by %s (not enforced)'):format(
+                    kind, target, intent.resource
+                ))
+                return false
+            end
+            intent.uses = intent.uses + 1
+            return true
+        end
+    end
+    return false
+end
+
+-- The net event of a foreign-target native reaches the server ahead of the announcement. The event is
+-- cancelled at once; the ban waits this long for the announcement and is dropped if it arrives.
+function WailsSessionSecurityPrivate.deferForeignTargetVerdict(sender, kind, target, judge)
+    local P = WailsSessionSecurityPrivate
+    if P.ENFORCE_FOREIGN_TARGET_INTENTS ~= true then return false end
+    local state = P.announcedIntentState(sender)
+    if state == nil then return false end
+    for index = 1, #state.pending do
+        local pending = state.pending[index]
+        if pending.kind == kind and pending.target == target then return true end
+    end
+    if #state.pending >= P.announcedIntentLimits.entries then return false end
+    local pending = { kind = kind, target = target, epoch = state.connectionEpoch }
+    state.pending[#state.pending + 1] = pending
+    Citizen.SetTimeout(P.announcedIntentLimits.pendingMs, function()
+        if pending.withdrawn == true then return end
+        local current = P.announcedIntents[sender]
+        if current ~= nil then
+            for index = #current.pending, 1, -1 do
+                if current.pending[index] == pending then table.remove(current.pending, index) end
+            end
+        end
+        if P.connectionEpochs[sender] ~= pending.epoch then return end
+        judge()
+    end)
+    return true
+end
+
+-- Observe only: says whether a client announcement would have explained a spawn verdict. It never changes one.
+function WailsSessionSecurityPrivate.shadowClientCreation(sender, entityKind, model)
+    local P = WailsSessionSecurityPrivate
+    local state = P.announcedIntentState(sender)
+    if state == nil or type(model) ~= 'number' then return false end
+    model = model % 4294967296
+    local now = GetGameTimer()
+    local limits = P.announcedIntentLimits
+    for index = #state.creations, 1, -1 do
+        local creation = state.creations[index]
+        if P.timerElapsed(now, creation.at) > limits.creationMs then
+            table.remove(state.creations, index)
+        elseif creation.entityKind == entityKind and creation.model == model
+            and P.isInstalledIntegrationResource(creation.resource)
+        then
+            table.remove(state.creations, index)
+            logPlayerDev(sender, ('creation witness would excuse %s %.0f by %s (not enforced)'):format(
+                entityKind, model, creation.resource
+            ))
+            return true
+        end
+    end
+    if #state.verdicts >= limits.creations then table.remove(state.verdicts, 1) end
+    state.verdicts[#state.verdicts + 1] = { entityKind = entityKind, model = model, at = now }
+    return false
+end
+-- END announced client intents
 
 function WailsSessionSecurityPrivate.pushActiveActionGrants(target)
     local state = WailsSessionSecurityPrivate.actionGrants[target]
@@ -4109,6 +4302,7 @@ local RATE_LIMITS = {
     nativeinvariant = { burst = 12, window = 60000 },
     installeddrop = { burst = 30, window = 60000 },
     installedholder = { burst = 90, window = 60000 },
+    installedintent = { burst = 100, window = 60000 },
     livestate = { burst = 12, window = 10000 },
     pedidentity = { burst = 8, window = 10000 },
     heartbeat = { burst = 15, window = 10000 },
@@ -9686,6 +9880,7 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.installedPersistentStates[src] = nil
     WailsSessionSecurityPrivate.actionTrails[src] = nil
     WailsSessionSecurityPrivate.clientHolderMirror[src] = nil
+    WailsSessionSecurityPrivate.announcedIntents[src] = nil
     WailsSessionSecurityPrivate.txAdminStates[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
     WailsSessionSecurityPrivate.victimHistory[src] = nil
@@ -12084,6 +12279,7 @@ WailsSessionSecurityPrivate.logOnlyTransportFaults = {
     screenshot_rate_exceeded = true,
     ingame_admin_rate_exceeded = true,
     installed_holder_rate_exceeded = true,
+    installed_intent_rate_exceeded = true,
 }
 
 AddEventHandler(Wails.internalEvent('wails:transport:v2:violation'), function(
@@ -15891,6 +16087,11 @@ secureMessageHandlers.installed_holder = function(src, body)
     WailsSessionSecurityPrivate.noteClientHolder(src, body)
 end
 
+secureMessageHandlers.installed_intent = function(src, body)
+    if not allowRequest(src, 'installedintent') or type(body) ~= 'table' then return end
+    WailsSessionSecurityPrivate.noteAnnouncedIntent(src, body)
+end
+
 secureMessageHandlers.ped_identity = function(src, body)
     if not allowRequest(src, 'pedidentity') or type(body) ~= 'table' then return end
     local sequence = tonumber(body.seq)
@@ -19049,6 +19250,7 @@ end)()
         serverLaneState.clipJudged[src] = nil
         WailsSessionSecurityPrivate.clientSprintWitnesses[src] = nil
         WailsSessionSecurityPrivate.clientHolderMirror[src] = nil
+        WailsSessionSecurityPrivate.announcedIntents[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
         trustedMovement[src] = nil
@@ -20444,8 +20646,10 @@ end)()
         if not sender or not activeFor(sender, 'AntiClearTasks') then return end
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
+        if WailsSessionSecurityPrivate.consumeForeignTargetIntent(sender, 'tasks', owner) then return end
         CancelEvent()
-        ban(sender, 'AntiClearTasks', 'Player tried to clear tasks (V211)')
+        local function judge() ban(sender, 'AntiClearTasks', 'Player tried to clear tasks (V211)') end
+        if not WailsSessionSecurityPrivate.deferForeignTargetVerdict(sender, 'tasks', owner, judge) then judge() end
     end)
 
     AddEventHandler('givePedScriptedTaskEvent', function(sender, data)
@@ -20523,8 +20727,12 @@ end)()
         if not activeFor(sender, 'GiveWeapon') then return end
         owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
+        if WailsSessionSecurityPrivate.consumeForeignTargetIntent(sender, 'give-weapon', owner) then return end
         CancelEvent()
-        ban(sender, 'GiveWeapon', ('Player tried to give weapon (V216): %s'):format(tostring(data.weaponType)))
+        local function judge()
+            ban(sender, 'GiveWeapon', ('Player tried to give weapon (V216): %s'):format(tostring(data.weaponType)))
+        end
+        if not WailsSessionSecurityPrivate.deferForeignTargetVerdict(sender, 'give-weapon', owner, judge) then judge() end
     end)
 
     local function handleRemoveWeapon(sender, data)
@@ -20533,8 +20741,10 @@ end)()
         if not sender or not activeFor(sender, 'AntiRemoveWeapons') then return end
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
+        if WailsSessionSecurityPrivate.consumeForeignTargetIntent(sender, 'remove-weapon', owner) then return end
         CancelEvent()
-        ban(sender, 'AntiRemoveWeapons', 'Player tried to remove weapons (V217)')
+        local function judge() ban(sender, 'AntiRemoveWeapons', 'Player tried to remove weapons (V217)') end
+        if not WailsSessionSecurityPrivate.deferForeignTargetVerdict(sender, 'remove-weapon', owner, judge) then judge() end
     end
     AddEventHandler('removeWeaponEvent', handleRemoveWeapon)
     AddEventHandler('removeAllWeaponsEvent', handleRemoveWeapon)
@@ -22727,6 +22937,11 @@ end)()
         then
             return false
         end
+        local txOk, txDeleting = pcall(P.txAdminGrants, owner, 'vehicle-delete')
+        if txOk and txDeleting == true then
+            logPlayerDev(owner, 'vehicle removal not judged: txAdmin delete vehicle')
+            return false
+        end
         P.recordCheatIncident(owner, pos, victim)
         lane.restoreHijackedVehicle(record.snapshot, owner, record.driver, record.driverAt, record.driverEpoch)
         local reason = ('Deleted a vehicle player %s sat in %dms earlier from %.0fm away'):format(
@@ -23247,6 +23462,7 @@ end)()
             return true
         end
         logPlayerDev(sender, ('unattributed object: model=%s %s'):format(tostring(model), detail))
+        pcall(WailsSessionSecurityPrivate.shadowClientCreation, sender, 'object', model)
         ban(sender, 'SpawnObject', ('Player tried to spawn object (V255): %s'):format(tostring(model)))
         return true
     end
@@ -23678,6 +23894,7 @@ end)()
                 and not hasEntityProvenance()
             then
                 CancelEvent()
+                pcall(WailsSessionSecurityPrivate.shadowClientCreation, sender, 'vehicle', model)
                 return ban(sender, 'SpawnVehicle', 'Player tried to spawn vehicle (V265): ' .. tostring(model))
             end
             if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogVehicleSpawnsToConsole == true then
@@ -23711,6 +23928,7 @@ end)()
                 and not hasEntityProvenance()
             then
                 CancelEvent()
+                pcall(WailsSessionSecurityPrivate.shadowClientCreation, sender, 'ped', model)
                 return ban(sender, 'SpawnPed', 'Player tried to spawn ped (V269): ' .. tostring(model))
             end
             if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogPedSpawnsToConsole == true then

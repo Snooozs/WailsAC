@@ -759,7 +759,7 @@ for (const isServer of [false, true]) {
 
 // ---- 3b. the state hooks of shared.lua: target, value and the one-second repeat filter ----
 function stateHookProgram(shared) {
-  const block = between(shared, "    local steadySeen = {}", "\n    local vehicleTuningGuardEnabled = false");
+  const block = between(shared, "    local steadySeen = {}", "\n    -- A script acting on another player's ped, or creating a networked entity, tells Wails");
   return String.raw`
 local clock = 1000
 local function originalGetGameTimer() return clock end
@@ -960,7 +960,7 @@ let stateHookCases = 0;
 // The same hooks exist in shared.js, with the same targets and the same repeat filter.
 {
   const jsBlock = between(sharedJs, "    const steadySeen = new Map();", "    // JavaScript counterpart of shared.lua's executor and thread guards.");
-  const luaBlock = between(sharedLua, "    local steadySeen = {}", "\n    local vehicleTuningGuardEnabled = false");
+  const luaBlock = between(sharedLua, "    local steadySeen = {}", "\n    -- A script acting on another player's ped, or creating a networked entity, tells Wails");
   const luaHooked = new Set([...luaBlock.matchAll(/installHook\('(\w+)'/g)].map((match) => match[1]));
   for (const list of luaBlock.matchAll(/for _, nativeName in ipairs\(\{([^}]*)\}\) do/g)) {
     for (const match of list[1].matchAll(/'(\w+)'/g)) luaHooked.add(match[1]);

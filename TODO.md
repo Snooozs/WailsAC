@@ -1,5 +1,34 @@
 # TODO
 
+- [ ] **Livetest Halter-Spiegel, neue Hooks und angekündigte Intents (Stand 2026-11-12, vor dem Release zwingend).**
+      B3, der Rest von B4, B6, B5 (nur Beobachtung) und der Rest von B1 sind gebaut und nur in einer Lua-VM geprüft
+      (`test-holder-mirror.mjs`, `test-installed-state-holders.mjs`, `test-announced-intents.mjs`), nie auf einem
+      FXServer oder Client und nicht unter dem Wails Obfuscator. Auf der Testbox mit DevMode, allen Detections an,
+      **ohne** Bypass-Gruppe, mit einer integrierten Lua-Test-Resource: (1) **Join zuerst:** zwei neue
+      Nachrichtenarten (`installed_holder`, `installed_intent`); ein Join darf nie in „Secure client transport
+      failed“ enden. (2) Spiegel: nach `SetEntityInvincible(ped, true)` aus der Test-Resource steht im Server-Dev-Log
+      `client holder held: invincible by <Resource>`, nach `false` `released`; fünf Minuten unverwundbar stehen ohne
+      V181/V289. Dasselbe für `SetEntityVisible(ped, false)` ohne Waffe (V285/V286), eine Script-Kamera 200 m vom Ped
+      (V184), `FreezeEntityPosition` plus `SetEntityCoords`-Fahrt (V19, V203), `SetEntityCollision(ped, false)` mit
+      Bewegung (V1/V15, V203), `SetSuperJumpThisFrame` jeden Frame (V86, V182), `SetPlayerWeaponDamageModifier(pid,
+      6.0)` (V107, V183), `SetEntityCanBeDamaged(vehicle, false)` während zwei Spieler auf das Auto schießen (V127,
+      V246). (3) Gegenproben: derselbe Zustand aus einer nicht integrierten Resource und aus einem Menü wird weiter
+      gebannt; unverwundbar **und** auf einen Spieler schießen bannt trotz Halter; unsichtbar mit Waffe in der Hand
+      bannt trotz Halter. (4) Übrige neue Halter im Client-Dev-Log (`script state held: <Gruppe>`): Rüstung
+      (`SetPedArmour` von 0 auf 100, V81), Max-Health 300 (V79), Tyres, Fuel 200, Farbwechsel-Schleife (V133),
+      Abschlepp-Attach des gefahrenen Autos (V135), Launchpad per `SetEntityVelocity` (V68). (5) Fremdziel: ein
+      Cuff-/Entwaffnen-Script der Test-Resource ruft `ClearPedTasksImmediately`, `RemoveAllPedWeapons` und
+      `GiveWeaponToPed` auf einen zweiten Spieler: kein Ban; **wirkt der Aufruf beim ersten Mal?** Wenn im Dev-Log
+      die Ankündigung nach dem gecancelten Event steht, kommt sie zu spät und der erste Aufruf verpufft (dann wäre
+      der nächste Schritt, das Event für die Wartezeit nicht zu canceln, eine eigene Entscheidung). Gegenprobe aus
+      dem Menü: Ban nach etwa 1,5 s. (6) Erzeugung: ein Garagen-Script spawnt clientseitig ein vernetztes Fahrzeug,
+      einen Ped und ein Objekt mit eingeschaltetem Spawn-Trio. Steht im Dev-Log `creation witness would excuse …`
+      (rechtzeitig) oder `arrived N ms late`? Diese Zahl entscheidet, ob ein scharfer Erzeugungs-Witness überhaupt
+      geht. (7) txAdmin: „Fahrzeug löschen“ auf ein Auto, in dem gerade ein zweiter Spieler saß, aus über 50 m:
+      kein V294; Noclip an und fünf Minuten fliegen: setzt der Client die Position oder die Kleidung zurück? (8)
+      Kosten: resmon einer Resource, die `FreezeEntityPosition`, `SetEntityCollision`, `ClearPedTasks` und
+      `SetEntityVelocity` jeden Frame ruft, vor und nach dem Release; FPS mit 200+ Resources. (9) JS-Resource:
+      dieselben Halter entstehen im Client, werden aber nicht gespiegelt und kündigen nichts an.
 - [ ] **Livetest txAdmin-Brücke und Script-Kontext am Ban (Stand 2026-11-11, vor dem Release zwingend).** Nur in
       einer Lua-VM geprüft (`test-txadmin-bridge.mjs`), nie auf einem FXServer. Auf der Testbox mit DevMode, allen
       Detections an und **ohne** Bypass-Gruppe, als txAdmin-Admin: (1) Kommt `txsv:logger:menuEvent` überhaupt mit
@@ -13,8 +42,8 @@
       Spieler (Treffer-Lanes müssen weiter greifen), und ein Spieler **ohne** txAdmin-Recht löst
       `txsv:req:changePlayerMode` aus (kein Halter, weiter gemeldet). (9) Bei einem beliebigen Testban steht im
       Dev-Log `script context at ban: …` und, wenn ein Script beteiligt war, im Panel-Log eine Zeile der Kategorie
-      `Ban context` ohne Native-Namen. Offen im Code: txAdmin „Fahrzeug löschen“ gegen `AntiVehicleHijack` Lane 3,
-      Freeze, und ob Client-Rücksetzer (V13/V14, Outfit) einen Admin im Noclip stören.
+      `Ban context` ohne Native-Namen. „Fahrzeug löschen“ ist seit 2026-11-12 gebaut (oberster Punkt, Nr. 7). Offen:
+      Freeze, und ob Client-Rücksetzer (V13/V14, Outfit) einen Admin im Noclip stören (per Code gelesen: nein).
 - [ ] **Livetest Client-Halter für Script-Zustände (Stand 2026-11-11, vor dem Release zwingend).** Nur in einer
       Lua-VM geprüft (`test-installed-state-holders.mjs`), nie auf einem FXServer oder Client, auch nicht unter
       dem Wails Obfuscator. Auf der Testbox mit DevMode, allen Detections an, **ohne** Bypass-Gruppe, mit einer
@@ -34,9 +63,10 @@
       in einer nicht integrierten Resource wird weiter gemeldet, solange kein ehrliches Script sie angefragt hat.
       (6) JS-Resource: dieselben Aufrufe, Booleans kommen dort roh an. (7) Kosten: resmon einer Resource, die
       `SetEntityAlpha`/`SetEntityVisible` jeden Frame auf viele Peds ruft (Charakterauswahl), vor und nach dem
-      Release; `npm run bench:client` und `scripts/diff-shared-real-lua.mjs` gegen den Stand davor sind noch nicht
-      gelaufen. (8) Server-Lanes derselben Zustände (V181, V184, V285, V286, V289) bannen weiter: das ist
-      erwartet, bis der Halter-Spiegel (B3) gebaut ist.
+      Release; `scripts/diff-shared-real-lua.mjs` ist am 2026-11-12 gelaufen (gegen `09b35267` und gegen den Stand vor
+      den neuen Hooks: 277 Client- und 321 Server-Szenarien identisch), `trace-natives-diff.mjs` ebenfalls
+      (40107 Native-Aufrufe, nur Zeilennummern in Thread-Namen unterscheiden sich). (8) Die Server-Lanes derselben
+      Zustände deckt seit 2026-11-12 der Halter-Spiegel ab (oberster Punkt).
 - [ ] **Livetest shared.lua Stack-Walk, Namens-Zwischenspeicher und NUI-Health-Check (Stand 2026-10-23, vor dem
       Release).** In fengari gegen den alten Code geprüft (`test-shared-provenance-walk.mjs`), nie unter Luraph oder auf
       einem FXServer. Auf einer Testbox mit Luraph-Build: (1) AntiCodeInjection an: lokales `TriggerEvent`,
