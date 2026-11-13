@@ -235,6 +235,11 @@ function dropDiagnostics.invoker()
     local ok, invoker = originalPcall(originalGetInvokingResource)
     return 'from ' .. originalTostring(ok and invoker or 'unknown')
 end
+function dropDiagnostics.source()
+    local ok, value = originalPcall(originalRawget, _G, 'source')
+    if not ok then return ' src=?' end
+    return ' src=' .. originalStringSub(originalTostring(value), 1, 24) .. ' (' .. originalType(value) .. ')'
+end
 function dropDiagnostics.notReady(eventName)
     if not wailsRuntimeStartedOnce then return end
     dropDiagnostics.notReadyCount = dropDiagnostics.notReadyCount + 1
@@ -1698,7 +1703,7 @@ else
                 and not isIgnoredEvent(eventName)
                 and foreignLocalDispatchBlocked(eventName)
             then
-                dropDiagnostics.report('local-dispatch-blocked', eventName, dropDiagnostics.invoker())
+                dropDiagnostics.report('local-dispatch-blocked', eventName, dropDiagnostics.invoker() .. dropDiagnostics.source())
                 return
             end
             return callback(...)
