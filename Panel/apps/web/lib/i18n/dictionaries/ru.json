@@ -946,7 +946,6 @@
  "Profile and security settings": "Настройки профиля и безопасности",
  "Projectiles": "Снаряды",
  "Protect against event triggering exploits": "Защита от эксплойтов вызова событий",
- "Protect all Lua files except fxmanifest.lua and stuff/clientloader/clientloader.lua. Keep the clientloader unchanged; it runs separately in each installed resource.": "Защити все файлы Lua, кроме fxmanifest.lua и stuff/clientloader/clientloader.lua. Clientloader оставь без изменений: он работает отдельно в каждом установленном ресурсе.",
  "Protected network events": "Защищённые сетевые события",
  "Protection problem": "Проблема защиты",
  "Protocol or policy upgrade required": "Требуется обновление протокола или политики",

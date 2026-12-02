@@ -962,7 +962,6 @@
  "Profile and security settings": "Profil ve güvenlik ayarları",
  "Projectiles": "Mermiler/Fırlatılanlar",
  "Protect against event triggering exploits": "Event tetikleme exploit'lerine karşı koru",
- "Protect all Lua files except fxmanifest.lua and stuff/clientloader/clientloader.lua. Keep the clientloader unchanged; it runs separately in each installed resource.": "fxmanifest.lua ve stuff/clientloader/clientloader.lua dışındaki tüm Lua dosyalarını koru. Clientloader'a dokunma; kurulu her resource'ta ayrı çalışır.",
  "Protected network events": "Korunan ağ event'leri",
  "Protection problem": "Koruma sorunu",
  "Protocol or policy upgrade required": "Protokol veya politika yükseltmesi gerekli",

@@ -1051,6 +1051,193 @@ secureMessageHandlers.installed_drop = function(src, body)
         WailsSessionSecurityPrivate.emitEventDropNotice(resource, body.event)
     end
 end
+-- BEGIN callsite attestation
+WailsSessionSecurityPrivate.callsiteAttestation = {
+    files = {}, fileCount = 0, maxFiles = 512, maxFileBytes = 8388608,
+    players = {}, fileMismatchers = {}, unreliable = {},
+    resourceStartedAt = {}, bootAt = os.time(),
+    maxEntries = 64, maxSeenPerPlayer = 8192, strikes = 3, judgeDelayMs = 30000, peerWindowMs = 600000,
+}
+AddEventHandler('onResourceStart', function(name)
+    if type(name) == 'string' then
+        WailsSessionSecurityPrivate.callsiteAttestation.resourceStartedAt[name] = os.time()
+    end
+end)
+function WailsSessionSecurityPrivate.attestFile(resource, path)
+    local A = WailsSessionSecurityPrivate.callsiteAttestation
+    local key = resource .. '\0' .. path
+    local generation = WailsSessionSecurityPrivate.startedResourceGeneration
+    local cached = A.files[key]
+    if cached ~= nil and cached.generation == generation then return cached.entry end
+    local entry = false
+    local readOk, text = pcall(trustedLoadResourceFile, resource, path)
+    if readOk and type(text) == 'string' and #text > 0 and #text <= A.maxFileBytes
+        and text:sub(1, 4) ~= 'FXAP' and not text:find('\0', 1, true)
+    then
+        local lines, count, position = {}, 0, 1
+        while true do
+            local lineEnd = text:find('\n', position, true)
+            count = count + 1
+            lines[count] = text:sub(position, (lineEnd or (#text + 1)) - 1)
+            if not lineEnd then break end
+            position = lineEnd + 1
+        end
+        entry = { text = text, lines = lines, count = count, names = {} }
+    end
+    if A.fileCount >= A.maxFiles then A.files, A.fileCount = {}, 0 end
+    if cached == nil then A.fileCount = A.fileCount + 1 end
+    A.files[key] = { generation = generation, entry = entry }
+    return entry
+end
+-- The same rules shared.lua applies on the client (provenance.frameVerdict and provenance.callsite), applied to
+-- the server's copy of the file. A client that runs the bytes the server ships gets the same answer on both sides.
+function WailsSessionSecurityPrivate.attestVerdict(entry, line, lineDefined, nativeName, tail)
+    if line >= 1 then
+        if line > entry.count or lineDefined > entry.count then return 'forged-line' end
+        if lineDefined >= 1 and not entry.lines[lineDefined]:find('function', 1, true) then return 'forged-function' end
+    end
+    if tail or line < 1 or line > entry.count then return nil end
+    local names = entry.names[nativeName]
+    if names == nil then
+        names = false
+        if entry.text:find(nativeName, 1, true) or entry.text:find('InvokeNative', 1, true) then
+            names = { nativeName, 'InvokeNative' }
+            for alias in entry.text:gmatch('([%w_%.:]+)%s*=%s*[%w_%.]-' .. nativeName .. '%f[^%w_]') do
+                local last = alias:match('([%w_]+)$')
+                if last and last ~= nativeName and #names < 34 then names[#names + 1] = last end
+            end
+        end
+        entry.names[nativeName] = names
+    end
+    if names == false then return nil end
+    local text = entry.lines[line]
+    for index = 1, #names do
+        if text:find(names[index], 1, true) then return nil end
+    end
+    return 'forged-callsite'
+end
+-- A file edited on the server after its resource started is not what clients run: never judged.
+function WailsSessionSecurityPrivate.attestFileReliable(resource, path)
+    local A = WailsSessionSecurityPrivate.callsiteAttestation
+    local key = resource .. '\0' .. path
+    if A.unreliable[key] == WailsSessionSecurityPrivate.startedResourceGeneration then return false end
+    local startedAt = A.resourceStartedAt[resource] or A.bootAt
+    local statOk, modifiedAt = pcall(function() return ingress():wailsFileModifiedAt(resource, path) end)
+    if not statOk or type(modifiedAt) ~= 'number' or modifiedAt < 0 or modifiedAt > startedAt then
+        A.unreliable[key] = WailsSessionSecurityPrivate.startedResourceGeneration
+        return false
+    end
+    return true
+end
+function WailsSessionSecurityPrivate.attestPlayer(src)
+    local A = WailsSessionSecurityPrivate.callsiteAttestation
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    if epoch == nil then return nil end
+    local state = A.players[src]
+    if type(state) ~= 'table' or state.connectionEpoch ~= epoch then
+        state = { connectionEpoch = epoch, seen = {}, seenCount = 0, mismatches = {}, mismatchCount = 0 }
+        A.players[src] = state
+    end
+    return state
+end
+function WailsSessionSecurityPrivate.noteCallsiteAttestation(src, body)
+    local P = WailsSessionSecurityPrivate
+    local A = P.callsiteAttestation
+    if not P.authConfigurationReady or detectionConfig.AntiLoadInjection ~= true then return end
+    local entries = body.entries
+    if type(entries) ~= 'table' or #entries < 1 or #entries > A.maxEntries then return end
+    local state = P.attestPlayer(src)
+    if state == nil then return end
+    local now = GetGameTimer()
+    for index = 1, #entries do
+        local item = entries[index]
+        if type(item) == 'table' then
+            local resource, path, nativeName = item[1], item[2], item[6]
+            local line, lineDefined, lastDefined = tonumber(item[3]), tonumber(item[4]), tonumber(item[5])
+            local tail = item[7] == true
+            if type(resource) == 'string' and #resource >= 1 and #resource <= 64 and not resource:find('[^%w_.%-]')
+                and type(path) == 'string' and #path >= 5 and #path <= 256 and not path:find('..', 1, true)
+                and not path:find('[%z\1-\31\\]') and path:sub(1, 1) ~= '/' and path:lower():sub(-4) == '.lua'
+                and type(nativeName) == 'string' and #nativeName >= 1 and #nativeName <= 64
+                and not nativeName:find('[^%w_.]')
+                and line and lineDefined and lastDefined
+                and line == math.floor(line) and lineDefined == math.floor(lineDefined)
+                and lastDefined == math.floor(lastDefined)
+                and line >= -1 and line <= 10000000 and lineDefined >= -1 and lineDefined <= 10000000
+                and lastDefined >= -1 and lastDefined <= 10000000
+                and GetResourceState(resource) == 'started'
+            then
+                local key = table.concat({ resource, path, line, lineDefined, nativeName, tail and 't' or 'f' }, '\0')
+                if state.seen[key] == nil and state.seenCount < A.maxSeenPerPlayer then
+                    state.seen[key] = true
+                    state.seenCount = state.seenCount + 1
+                    local file = P.attestFile(resource, path)
+                    local verdict = file and P.attestVerdict(file, line, lineDefined, nativeName, tail) or nil
+                    if verdict ~= nil then
+                        local fileKey = resource .. '\0' .. path
+                        local mismatchers = A.fileMismatchers[fileKey]
+                        if mismatchers == nil then
+                            mismatchers = {}
+                            A.fileMismatchers[fileKey] = mismatchers
+                        end
+                        mismatchers[src] = now
+                        logPlayerDev(src, ('callsite attestation: %s at %s/%s:%d (function at %d) does not match the server copy (%s)')
+                            :format(nativeName, resource, path, line, lineDefined, verdict))
+                        if state.mismatches[key] == nil then
+                            state.mismatches[key] = { fileKey = fileKey, resource = resource, path = path }
+                            state.mismatchCount = state.mismatchCount + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if state.mismatchCount >= A.strikes and not state.judging then
+        state.judging = true
+        local epoch = state.connectionEpoch
+        Citizen.SetTimeout(A.judgeDelayMs, function()
+            state.judging = false
+            if P.connectionEpochs[src] ~= epoch or A.players[src] ~= state then return end
+            P.judgeCallsiteAttestation(src, state)
+        end)
+    end
+end
+function WailsSessionSecurityPrivate.judgeCallsiteAttestation(src, state)
+    local P = WailsSessionSecurityPrivate
+    local A = P.callsiteAttestation
+    if detectionConfig.AntiLoadInjection ~= true then return false end
+    local now = GetGameTimer()
+    local counted, kept = 0, {}
+    for key, mismatch in pairs(state.mismatches) do
+        local peers = 0
+        for other, at in pairs(A.fileMismatchers[mismatch.fileKey] or {}) do
+            if other ~= src and P.connectionEpochs[other] ~= nil and P.timerElapsed(now, at) <= A.peerWindowMs then
+                peers = peers + 1
+            end
+        end
+        local fresh = P.attestFile(mismatch.resource, mismatch.path)
+        local cached = A.files[mismatch.fileKey]
+        local readOk, current = pcall(trustedLoadResourceFile, mismatch.resource, mismatch.path)
+        local unchanged = fresh and readOk and current == fresh.text and cached and cached.entry == fresh
+        if peers > 0 or not unchanged or not P.attestFileReliable(mismatch.resource, mismatch.path) then
+            -- more than one player disagrees with this file, or it changed: the server copy is what is off
+            A.unreliable[mismatch.fileKey] = P.startedResourceGeneration
+            logPlayerDev(src, ('callsite attestation: %s/%s is not judged (another player or the file itself disagrees)')
+                :format(mismatch.resource, mismatch.path))
+        else
+            counted = counted + 1
+            kept[#kept + 1] = mismatch.resource
+        end
+    end
+    if counted < A.strikes then return false end
+    if P.laneBan == nil then return false end
+    return P.laneBan(src, 'AntiLoadInjection', 'Player tried to use load injection (V296): ' .. kept[1]) == true
+end
+-- END callsite attestation
+secureMessageHandlers.callsite_attest = function(src, body)
+    if not allowRequest(src, 'callsiteattest') or type(body) ~= 'table' then return end
+    WailsSessionSecurityPrivate.noteCallsiteAttestation(src, body)
+end
 secureMessageHandlers.installed_holder = function(src, body)
     if not allowRequest(src, 'installedholder') or type(body) ~= 'table' then return end
     WailsSessionSecurityPrivate.noteClientHolder(src, body)

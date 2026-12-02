@@ -543,6 +543,7 @@ export const DETECTION_GROUPS = [
       "AntiCodeInjection",
       "AntiExecutorApi",
       "AntiThreadInjection",
+      "AntiLoadInjection",
       "AntiTxAdminSpoof",
       "AntiClearTasks",
       "AntiBurnPlayer",
@@ -758,6 +759,7 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiNativeHookSpoof: false,
   AntiExecutorApi: false,
   AntiThreadInjection: false,
+  AntiLoadInjection: false,
   AntiClearTasks: false,
   AntiBurnPlayer: false,
   AntiReplicatedPlayerFlags: false,
@@ -847,7 +849,7 @@ export const UNVERIFIED_DETECTIONS: readonly string[] = [
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiNativeHookSpoof",
   "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits",
   "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit",
-  "AntiResourceHijack", "AntiVehicleExplode", "AntiNoCombatDamages", "AntiNoRecoil",
+  "AntiResourceHijack", "AntiVehicleExplode", "AntiNoCombatDamages", "AntiNoRecoil", "AntiLoadInjection",
 ];
 
 /** Client-created entities never carry server provenance: an installed hook mints an entity intent
@@ -861,8 +863,15 @@ export const CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS: readonly string[] = [
   "SpawnPed",
 ];
 
+/** Beta detections that have not run on a test server yet: off for a new license too (Regel Nr. 2), until the
+ * owner has tested them and removes them from this list. */
+export const UNTESTED_NEW_DETECTIONS: readonly string[] = ["AntiLoadInjection"];
+
 /** Every other detection, Beta included, starts on for a new license (owner decision 2026-10-21). */
-export const NEW_LICENSE_DISABLED_DETECTIONS: readonly string[] = [...CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS];
+export const NEW_LICENSE_DISABLED_DETECTIONS: readonly string[] = [
+  ...CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS,
+  ...UNTESTED_NEW_DETECTIONS,
+];
 
 /** Written once when a license is created (redeem, payment) and by the dashboard's reset. It is
  * never used to fill missing keys: existing licenses fall back to DEFAULT_LICENSE_CONFIGURATION,
@@ -1260,7 +1269,7 @@ export const BAN_HOLOGRAM_SETTING_MIN_VERSION = "0.4.26";
  * as BAN_HOLOGRAM_SETTING_MIN_VERSION: at least the version this change is actually published as,
  * and the resource goes out before the Panel (Regel Nr. 4 in AGENTS.md). */
 export const ANTI_ESP_SETTING_MIN_VERSION = "0.4.27";
-export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit", "AntiResourceHijack", "AntiVehicleExplode"];
+export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit", "AntiResourceHijack", "AntiVehicleExplode", "AntiLoadInjection"];
 
 /** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
  * but retain explicit runtime guards so a rolling deployment or malformed test fixture cannot

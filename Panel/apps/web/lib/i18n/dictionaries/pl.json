@@ -969,7 +969,6 @@
  "Profile and security settings": "Ustawienia profilu i bezpieczeństwa",
  "Projectiles": "Pociski",
  "Protect against event triggering exploits": "Chroń przed exploitami wywołującymi zdarzenia",
- "Protect all Lua files except fxmanifest.lua and stuff/clientloader/clientloader.lua. Keep the clientloader unchanged; it runs separately in each installed resource.": "Zabezpiecz wszystkie pliki Lua oprócz fxmanifest.lua i stuff/clientloader/clientloader.lua. Zostaw clientloader bez zmian; działa osobno w każdym zainstalowanym resource.",
  "Protected network events": "Chronione zdarzenia sieciowe",
  "Protection problem": "Problem z ochroną",
  "Protocol or policy upgrade required": "Wymagana aktualizacja protokołu lub polityki",

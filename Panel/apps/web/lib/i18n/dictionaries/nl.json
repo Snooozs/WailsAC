@@ -923,7 +923,6 @@
  "Profile and security settings": "Profiel- en beveiligingsinstellingen",
  "Projectiles": "Projectielen",
  "Protect against event triggering exploits": "Bescherm tegen exploits die events activeren",
- "Protect all Lua files except fxmanifest.lua and stuff/clientloader/clientloader.lua. Keep the clientloader unchanged; it runs separately in each installed resource.": "Bescherm alle Lua-bestanden behalve fxmanifest.lua en stuff/clientloader/clientloader.lua. Laat de clientloader ongewijzigd; hij draait apart in elke geïnstalleerde resource.",
  "Protected network events": "Beschermde netwerkevents",
  "Protection problem": "Beschermingsprobleem",
  "Protocol or policy upgrade required": "Protocol- of beleidsupgrade vereist",

@@ -2337,6 +2337,51 @@ end
 
 -- BEGIN txAdmin bridge
 WailsSessionSecurityPrivate.ENFORCE_TXADMIN_BRIDGE = true
+WailsSessionSecurityPrivate.cancelledHits = {}
+WailsSessionSecurityPrivate.cancelledHitWindowMs = 3000
+function WailsSessionSecurityPrivate.recordCancelledHit(sender, hitGlobalId)
+    local P = WailsSessionSecurityPrivate
+    sender = tonumber(sender)
+    if not sender or sender ~= math.floor(sender) or sender <= 0 or GetPlayerName(sender) == nil
+        or type(hitGlobalId) ~= 'number' or hitGlobalId ~= math.floor(hitGlobalId)
+        or hitGlobalId <= 0 or hitGlobalId > 65535
+    then
+        return false
+    end
+    local entityOk, entity = pcall(NetworkGetEntityFromNetworkId, hitGlobalId)
+    if not entityOk or type(entity) ~= 'number' or entity == 0 then return false end
+    local playerOk, isPlayer = pcall(IsPedAPlayer, entity)
+    if not playerOk or not (isPlayer == true or isPlayer == 1) then return false end
+    local ownerOk, target = pcall(NetworkGetEntityOwner, entity)
+    if not ownerOk or type(target) ~= 'number' or target <= 0 then return false end
+    local epoch = P.connectionEpochs[target]
+    if epoch == nil then return false end
+    local entry = P.cancelledHits[target]
+    if type(entry) ~= 'table' or entry.connectionEpoch ~= epoch then
+        entry = { connectionEpoch = epoch, senders = {}, count = 0 }
+        P.cancelledHits[target] = entry
+    end
+    if entry.senders[sender] == nil then
+        if entry.count >= 64 then entry.senders, entry.count = {}, 0 end
+        entry.count = entry.count + 1
+    end
+    entry.senders[sender] = GetGameTimer()
+    return true
+end
+function WailsSessionSecurityPrivate.hitCancelledElsewhere(target, sender, sinceAt)
+    local P = WailsSessionSecurityPrivate
+    if sinceAt == nil then
+        if type(WasEventCanceled) ~= 'function' then return false end
+        local cancelledOk, cancelled = pcall(WasEventCanceled)
+        return cancelledOk and (cancelled == true or cancelled == 1)
+    end
+    local entry = P.cancelledHits[target]
+    if type(entry) ~= 'table' or entry.connectionEpoch ~= P.connectionEpochs[target] then return false end
+    local at = entry.senders[sender]
+    if type(at) ~= 'number' then return false end
+    local delta = P.timerDelta(at, sinceAt)
+    return delta >= -100 and delta <= P.cancelledHitWindowMs
+end
 WailsSessionSecurityPrivate.txAdminStates = {}
 WailsSessionSecurityPrivate.txAdminBoostedVehicles = {}
 WailsSessionSecurityPrivate.txAdminBoostedCount = 0

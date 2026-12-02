@@ -14796,6 +14796,45 @@ end)
     end)
     -- END announced intents
 
+    -- BEGIN callsite attestation
+    Trusted.CallsiteAttest = { budgetAt = nil, budget = 0, BUDGET = 8, WINDOW_MS = 10000, MAX_ENTRIES = 64 }
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'AttestInstalledCallsites', function(batch)
+        local A = Trusted.CallsiteAttest
+        local resource = Trusted.managedObservationResource(nil)
+        if resource == nil or Trusted.type(batch) ~= 'table' or trustedIsEnabledBody('AntiLoadInjection') ~= true then
+            return false
+        end
+        local count = #batch
+        if count < 1 or count > A.MAX_ENTRIES then return false end
+        local now = privatePinnedNative('GetGameTimer')()
+        if A.budgetAt == nil or (now - A.budgetAt) % 4294967296 >= A.WINDOW_MS then A.budgetAt, A.budget = now, 0 end
+        if A.budget >= A.BUDGET then return false end
+        local entries = {}
+        for index = 1, count do
+            local item = batch[index]
+            if Trusted.type(item) == 'table' then
+                local name, path, line, lineDefined, lastDefined, nativeName = item[1], item[2], item[3], item[4], item[5], item[6]
+                if Trusted.type(name) == 'string' and #name >= 1 and #name <= 64
+                    and Trusted.type(path) == 'string' and #path >= 5 and #path <= 256
+                    and Trusted.type(line) == 'number' and Trusted.type(lineDefined) == 'number'
+                    and Trusted.type(lastDefined) == 'number'
+                    and Trusted.type(nativeName) == 'string' and #nativeName >= 1 and #nativeName <= 64
+                then
+                    entries[#entries + 1] = { name, path, line, lineDefined, lastDefined, nativeName, item[7] == true }
+                end
+            end
+        end
+        if #entries == 0 then return false end
+        A.budget = A.budget + 1
+        local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+        local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
+        if runningThread then Trusted.WailsCoroutines[runningThread] = true end
+        local sent = Trusted.pcall(secureSend, 'callsite_attest', { entries = entries }, 'bulk')
+        if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
+        return sent == true
+    end)
+    -- END callsite attestation
+
     Trusted.ExecutorApiNames = {
         MachoHookNative = true, MachoUnhookNative = true, MachoInjectResource = true,
         MachoInjectResource2 = true, MachoInjectResource4 = true, MachoInjectResourceRaw = true,
@@ -14849,7 +14888,8 @@ end)
     Trusted.pcall(Trusted.registerInstalledActionExport, 'InstalledGuardState', function()
         return trustedIsEnabledBody('AntiCodeInjection') == true,
             trustedIsEnabledBody('AntiThreadInjection') == true,
-            trustedIsEnabledBody('AntiExecutorApi') == true
+            trustedIsEnabledBody('AntiExecutorApi') == true,
+            trustedIsEnabledBody('AntiLoadInjection') == true
     end)
 
     Trusted.InstalledHookFindings = {

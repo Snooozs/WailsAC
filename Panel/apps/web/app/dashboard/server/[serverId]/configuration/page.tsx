@@ -372,7 +372,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Code Injection",
     description: "Menus running code inside your resources",
     detections: [
-      "AntiCodeInjection", "AntiThreadInjection", "AntiResourceInjection", "AntiResourceHijack",
+      "AntiCodeInjection", "AntiThreadInjection", "AntiLoadInjection", "AntiResourceInjection", "AntiResourceHijack",
       "AntiResourceStop", "AntiMonitorInjection", "AntiTxAdminSpoof",
     ],
   },
@@ -649,6 +649,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiThreadInjection") {
     return "Detects cheat menus starting their own code inside your resources. Test on staging first.";
+  }
+  if (key === "AntiLoadInjection") {
+    return "Detects cheat menus that slip their code into your resources while they load. Works together with Anti Code Injection. Test on staging first, and restart a resource after editing its files.";
   }
   if (key === "AntiNativeHookSpoof") {
     return "Detects cheat menus that fake game values for every script.";

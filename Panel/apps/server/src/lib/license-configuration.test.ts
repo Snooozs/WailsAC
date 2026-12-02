@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS,
+  UNTESTED_NEW_DETECTIONS,
   UNVERIFIED_DETECTIONS,
   defaultLegacyDetectionPolicy,
   disableLegacyDetectionsWithEmptyLists,
@@ -106,12 +107,13 @@ describe("license settings", () => {
       expect(key in created, key).toBe(true);
       expect(created[key], key).toBe(false);
     }
+    expect(UNTESTED_NEW_DETECTIONS).toEqual(["AntiLoadInjection"]);
     for (const key of UNVERIFIED_DETECTIONS) {
       expect(key in created, `${key} is a real key`).toBe(true);
-      expect(created[key], key).toBe(true);
+      expect(created[key], key).toBe(!UNTESTED_NEW_DETECTIONS.includes(key));
     }
     expect(Object.entries(created).filter(([, on]) => !on).map(([key]) => key).sort()).toEqual([
-      "ForcedAnimationBlock", "ObjectWhitelist", "ParticleWhitelist", "PedBlacklist", "PedWhitelist",
+      "AntiLoadInjection", "ForcedAnimationBlock", "ObjectWhitelist", "ParticleWhitelist", "PedBlacklist", "PedWhitelist",
       "SpawnObject", "SpawnPed", "SpawnVehicle", "VehicleWhitelist",
     ]);
     // Beta reaches nobody who already has a license.

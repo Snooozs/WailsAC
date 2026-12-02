@@ -6203,8 +6203,8 @@ assert.match(
 // client re-sends a finding that keeps firing, and ingress.js names the case apart for this.
 assert.match(
   evidenceTransportRetryBlock,
-  /logOnlyTransportFaults = \{\s*detection_report_rate_exceeded = true,\s*screenshot_rate_exceeded = true,\s*ingame_admin_rate_exceeded = true,\s*installed_holder_rate_exceeded = true,\s*installed_intent_rate_exceeded = true,\s*\}/,
-  "only the over-budget detection report, player screenshot and in-game admin request may be log-only at the transport violation handler",
+  /logOnlyTransportFaults = \{\s*detection_report_rate_exceeded = true,\s*screenshot_rate_exceeded = true,\s*ingame_admin_rate_exceeded = true,\s*installed_holder_rate_exceeded = true,\s*installed_intent_rate_exceeded = true,\s*callsite_attest_rate_exceeded = true,\s*\}/,
+  "only the over-budget detection report, player screenshot, in-game admin request, holder, intent and callsite attestation may be log-only at the transport violation handler",
 );
 assert.match(
   evidenceTransportRetryBlock,
@@ -18205,8 +18205,8 @@ const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\
 // 146 with AntiHeadingNoClip and AntiNoGround (2026-10-07), 139 after seven switches were folded into
 // NoClip (AntiFrozenNoClip, AntiMovementStateAbuse, AntiSlowNoClip, AntiHeadingNoClip, AntiNoGround) and
 // AntiFreeCam (AntiFreeCamInput, AntiFreeCamLookAway) the same day, 140 with AntiResourceHijack (2026-10-08),
-// 141 with AntiVehicleExplode (2026-10-08).
-assert.equal(legacyDetectionItems.length, 141, "legacy/current detection catalog unexpectedly changed");
+// 141 with AntiVehicleExplode (2026-10-08), 142 with AntiLoadInjection (2026-12-02).
+assert.equal(legacyDetectionItems.length, 142, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,

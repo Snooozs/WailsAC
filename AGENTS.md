@@ -2530,6 +2530,48 @@ deployed/getestet.
   Bewusst **nicht** geändert: `managedCallerInfo` akzeptiert jeden `@<eigene Resource>/`-Chunk als eigene Datei,
   `provenance.check` nicht. Ihn zu verschärfen würde aus einem verworfenen Event eine `AntiCodeInjection`-Meldung machen.
   Test: `test-shared-installer.mjs` (fünf Loader-Formen, ignorierte Resource).
+- **AntiLoadInjection: Server-Abgleich der Aufrufstellen (Stand 2026-12-02, von Claude; Idee des Owners, nach Regel
+  Nr. 2 mit Doppelbestätigung gebaut; Beta, Default aus, auch für neue Lizenzen (`UNTESTED_NEW_DETECTIONS`); nie auf
+  einem FXServer oder Client gelaufen, nicht ausgerollt).** Ein Loader-Hook, der eine Datei beim Laden auf dem Client
+  verändert (Code vorne einfügen, in Zeile 1 quetschen, hinten anhängen), kann auch die Datei-Lesevorgänge von
+  `shared.lua` beantworten; dann besteht die Client-Prüfung. Jetzt merkt sich `provenance.check` nach jeder bestandenen
+  Prüfung die direkte Aufrufstelle (Resource, Pfad, Zeile, Funktionsstart, Funktionsende, Native, Tail-Call), nur für
+  Frames der Klassen `own`/`external` und keine ox_lib-Modulpfade, einmal pro Session (höchstens 4096, Warteschlange
+  256), und schickt sie im Sekunden-Thread alle 5 s gebündelt (≤ 64) über den neuen Export `AttestInstalledCallsites`
+  (`client.lua`, nur integrierte Resource, ≤ 8 Batches pro 10 s, Lease wie `AnnounceInstalledIntent`) als neue
+  verschlüsselte Art `callsite_attest`. **Vierstellenvertrag:** `secureSend` in `client.lua`, `KIND_LIMITS` in `ingress.js`
+  (16 KiB, Burst 16, Überlauf `callsite_attest_rate_exceeded` nur Log), Handler und `RATE_LIMITS.callsiteattest` (30/60 s) in
+  `server.lua`. `shared.lua` sammelt nur, solange `InstalledGuardState` als vierten Wert `true` liefert, und nur dort, wo
+  die Herkunftsprüfung läuft, also mit eingeschaltetem `AntiCodeInjection` (der Panel-Text sagt das). Der Server liest
+  die Datei selbst (`trustedLoadResourceFile`, Cache pro `startedResourceGeneration`, ≤ 512 Dateien) und wendet
+  `attestVerdict` an: **dieselben Regeln wie `provenance.frameVerdict`/`provenance.callsite`** (Zeile hinter dem
+  Dateiende, Funktionsstart ohne `function`, Aufrufzeile ohne Native/`InvokeNative`/Alias). Bei gleichen Bytes ist das
+  Urteil identisch (`test-callsite-attestation.mjs` vergleicht 3600 zufällige Fälle), ein ehrlicher Client weicht also
+  nie ab. **Urteil:** ab drei verschiedenen abweichenden Aufrufstellen wird nach 30 s geurteilt; eine Datei zählt dann nicht,
+  wenn ein zweiter verbundener Spieler in den letzten 10 min in derselben Datei abwich, wenn sie sich seit dem ersten
+  Lesen verändert hat oder wenn `wailsFileModifiedAt` (neuer privater Export in `ingress.js`, `fs.statSync` innerhalb
+  von `GetResourcePath`) sagt, dass sie nach dem Start ihrer Resource geändert wurde (Start aus `onResourceStart`, für
+  vorher gestartete Resources der Wails-Boot). Bleiben drei, bannt `laneBan` (Bypass, Schalter) mit
+  `Player tried to use load injection (V296): <resource>`. **Grenzen:** alle Angaben kommen aus `debug.getinfo` auf dem
+  Client; ein Cheat, der `debug.getinfo` vor `shared.lua` ersetzt, kann zur Server-Datei passende Angaben schicken (offen:
+  ob FiveM `shared_script`s einer Resource vor dem ersten `client_script` und damit vor `shared.lua` lädt, nur live
+  prüfbar). Minifizierte Ein-Zeilen-Dateien, Escrow und `@@clientloader:`-Chunks liefern nichts. Wer eine Datei ändert,
+  ohne die Resource neu zu starten, schaltet sie bis zum Neustart aus der Prüfung. Bot-Wissen: in `notYetPublic`, erst mit
+  dem Release aufnehmen. Ausrollen: erst Resource, dann Panel (neuer Detection-Key, in `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`).
+- **Anti-Invincible V2 zählt keine gecancelten Treffer mehr (Stand 2026-12-02, von Claude; nach Regel Nr. 2 mit
+  Doppelbestätigung; nie auf einem FXServer gelaufen, nicht ausgerollt).** Ein Safezone-Script oder ein eigener AC, der
+  `weaponDamageEvent` cancelt, ließ das Opfer wie unverwundbar aussehen (V289). Ein Treffer zählt nicht mehr, wenn
+  `WasEventCanceled()` in Wails' Handler schon `true` ist (der Canceller lief vorher) oder wenn eine integrierte
+  Server-Resource ihn als gecancelt meldet: `shared.lua` registriert serverseitig in jeder Resource, deren eigene
+  `server_script`s `CancelEvent` und `weaponDamageEvent` enthalten (oder einen Glob), per `SetTimeout(0)` einen späten
+  Beobachter (nach den eigenen Handlern der Resource), der bei `WasEventCanceled()` den neuen Export
+  `ReportCancelledHit(sender, hitGlobalId)` ruft (nur integrierte Resources). `recordCancelledHit` merkt sich Ziel,
+  Schütze und Zeit (an die Connection-Epoch gebunden, ≤ 64 Schützen pro Ziel); der 800-ms-Thread verwirft einen Treffer,
+  zu dem eine Meldung von höchstens 100 ms davor bis 3 s danach existiert. **Grenzen:** eine nicht integrierte Resource,
+  die nach Wails cancelt, wird nicht gesehen; ein Handler, den eine Resource erst später zur Laufzeit registriert, läuft
+  nach dem Beobachter; die Reihenfolge, in der FXServer Resources ein Event zustellt, ist nicht live geprüft.
+  `AntiReplicatedVehicleGodmode` hat dasselbe Muster und ist nicht angefasst. Test: `test-invincible-cancel.mjs`,
+  `test-damage-handler.mjs` (unverändertes Verhalten ohne Cancel).
 - **txAdmin-Chat-Vorschläge erreichen den Chat (2026-12-02, von Claude; nicht ausgerollt).** Wails blockierte jedes lokale
   `TriggerEvent` von `monitor` in einen Netz-Handler, also auch txAdmins `chat:addSuggestion`/`chat:removeSuggestion`
   (Westside: 37 Drops, txAdmin-Befehle fehlten in der Chat-Autovervollständigung). `foreignLocalDispatchBlocked` lässt

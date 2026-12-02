@@ -35,6 +35,7 @@ local originalPerformHttpRequest = PerformHttpRequest
 local originalGetNumResourceMetadata = GetNumResourceMetadata
 local originalGetResourceMetadata = GetResourceMetadata
 local originalGetResourceState = GetResourceState
+local capturedLoadResourceFile = LoadResourceFile
 local originalRegisterNuiCallback = RegisterNuiCallback
 local originalExports = exports
 local originalCitizenInternals = {}
@@ -709,6 +710,32 @@ local clientFunctionProvenance = nil
 local clientChunkClassifier = nil
 local reportInjectedServerEvent = nil
 local installedGuardSwitches = { codeInjection = true, threadInjection = true, executorApi = true }
+-- Call sites the provenance walk accepted, sent to Wails so the server can compare them with its own copy of
+-- the file (AntiLoadInjection, beta). Off until Wails says the switch is on.
+local callsiteAttestation = { enabled = false, seen = {}, seenCount = 0, queue = {}, queued = 0 }
+function callsiteAttestation.note(resource, path, line, defined, last, nativeName, tail)
+    local key = resource .. '\0' .. path .. '\0' .. line .. '\0' .. defined .. '\0' .. nativeName
+        .. (tail and '\0t' or '')
+    if callsiteAttestation.seen[key] ~= nil or callsiteAttestation.seenCount >= 4096 then return end
+    callsiteAttestation.seen[key] = true
+    callsiteAttestation.seenCount = callsiteAttestation.seenCount + 1
+    if callsiteAttestation.queued >= 256 then return end
+    callsiteAttestation.queued = callsiteAttestation.queued + 1
+    callsiteAttestation.queue[callsiteAttestation.queued] = { resource, path, line, defined, last, nativeName, tail == true }
+end
+function callsiteAttestation.flush()
+    local queued = callsiteAttestation.queued
+    if queued == 0 then return end
+    local queue, batch, rest = callsiteAttestation.queue, {}, {}
+    for index = 1, queued do
+        if index <= 64 then batch[index] = queue[index] else rest[index - 64] = queue[index] end
+    end
+    callsiteAttestation.queue = rest
+    callsiteAttestation.queued = queued > 64 and queued - 64 or 0
+    originalPcall(function()
+        return originalExports.Wails:AttestInstalledCallsites(batch)
+    end)
+end
 
 if isServer then
     local networkEvents = {}
@@ -1519,7 +1546,7 @@ else
         local badClass = provenance.badClass
         local frames = provenance.frames
         local haveDirect, wrapperTail = false, false
-        local directClass, directResource, directPath, directLine
+        local directClass, directResource, directPath, directLine, directDefined, directLast
         for level = 2, 100 do
             local info = getInfo(level, 'Slt')
             if originalType(info) ~= 'table' then break end
@@ -1550,6 +1577,8 @@ else
                         haveDirect = true
                         directClass, directResource, directPath = class, resourceName, path
                         directLine = currentLine or toNumber(info.currentline) or -1
+                        directDefined = toNumber(info.linedefined) or -1
+                        directLast = toNumber(info.lastlinedefined) or -1
                     end
                 end
             end
@@ -1578,6 +1607,11 @@ else
                 byPath[directLine] = ok
             end
             if not ok then return 'forged-callsite' end
+        end
+        if callsiteAttestation.enabled and (directClass == 'own' or directClass == 'external')
+            and originalType(directPath) == 'string' and originalStringSub(directPath, 1, 1) ~= '\1'
+        then
+            callsiteAttestation.note(directResource, directPath, directLine, directDefined, directLast, nativeName, wrapperTail)
         end
         return nil
     end
@@ -3384,7 +3418,7 @@ if not isServer then
                     and originalGetGameTimer() or 0
                 tick = tick + 1
                 if tick % 5 == 1 and wailsRuntimeExportsReady then
-                    local polled, codeInjection, threadInjection, executorApi = originalPcall(function()
+                    local polled, codeInjection, threadInjection, executorApi, loadInjection = originalPcall(function()
                         return originalExports.Wails:InstalledGuardState()
                     end)
                     if polled and originalType(codeInjection) == 'boolean'
@@ -3393,7 +3427,11 @@ if not isServer then
                         installedGuardSwitches.codeInjection = codeInjection
                         installedGuardSwitches.threadInjection = threadInjection
                         installedGuardSwitches.executorApi = executorApi
+                        callsiteAttestation.enabled = loadInjection == true
                     end
+                end
+                if tick % 5 == 3 and callsiteAttestation.enabled and wailsRuntimeExportsReady then
+                    callsiteAttestation.flush()
                 end
                 if tick % 5 == 0 and installedGuardSwitches.executorApi then
                     executorGuard.scan(executorGuard.resourceGlobals, 'global')
@@ -3403,3 +3441,48 @@ if not isServer then
         end)
     end
 end
+
+-- BEGIN cancelled hit sentinel
+if isServer and originalType(originalAddEventHandler) == 'function'
+    and originalType(capturedLoadResourceFile) == 'function'
+    and originalType(originalGetNumResourceMetadata) == 'function'
+    and originalType(originalGetResourceMetadata) == 'function'
+    and originalType(originalCitizenWrappedApi.SetTimeout) == 'function'
+    and originalType(WasEventCanceled) == 'function'
+then
+    local wasEventCanceled = WasEventCanceled
+    local cancelsDamage = false
+    local countOk, count = originalPcall(originalGetNumResourceMetadata, currentResourceName, 'server_script')
+    if countOk and originalType(count) == 'number' and count >= 0 and count <= 1024 then
+        for index = 0, count - 1 do
+            local pathOk, scriptPath = originalPcall(originalGetResourceMetadata, currentResourceName, 'server_script', index)
+            if pathOk and originalType(scriptPath) == 'string' and originalStringSub(scriptPath, 1, 1) ~= '@' then
+                if originalStringFind(scriptPath, '*', 1, true) then
+                    cancelsDamage = true
+                    break
+                end
+                local textOk, text = originalPcall(capturedLoadResourceFile, currentResourceName, scriptPath)
+                if textOk and originalType(text) == 'string'
+                    and originalStringFind(text, 'CancelEvent', 1, true)
+                    and originalStringFind(text, 'weaponDamageEvent', 1, true)
+                then
+                    cancelsDamage = true
+                    break
+                end
+            end
+        end
+    end
+    if cancelsDamage then
+        originalCitizenWrappedApi.SetTimeout(0, function()
+            originalAddEventHandler('weaponDamageEvent', function(sender, data)
+                local cancelledOk, cancelled = originalPcall(wasEventCanceled)
+                if not cancelledOk or not (cancelled == true or cancelled == 1) then return end
+                if originalType(data) ~= 'table' or originalType(data.hitGlobalId) ~= 'number' then return end
+                originalPcall(function()
+                    originalExports.Wails:ReportCancelledHit(sender, data.hitGlobalId)
+                end)
+            end)
+        end)
+    end
+end
+-- END cancelled hit sentinel

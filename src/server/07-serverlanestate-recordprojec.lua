@@ -1267,6 +1267,8 @@ nd)
                 and activeFor(target, 'Anti-Invincible V2')
                 and not WailsSessionSecurityPrivate.clientHolderExcuses(target, 'invincible-v2')
                 and not WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
+                and not (WailsSessionSecurityPrivate.hitCancelledElsewhere
+                    and WailsSessionSecurityPrivate.hitCancelledElsewhere(target, sender))
             then
                 if aggregateRateExceeded(
                     sender,
@@ -1295,6 +1297,7 @@ nd)
                 end
                 state.sequence = state.sequence + 1
                 local sequence = state.sequence
+                local hitAt = GetGameTimer()
                 CreateThread(function()
                     Wait(800)
                     if not activeFor(target, 'Anti-Invincible V2')
@@ -1304,6 +1307,8 @@ nd)
                         or GetEntityHealth(targetPed) <= 100
                         or WailsSessionSecurityPrivate.clientHolderExcuses(target, 'invincible-v2')
                         or WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
+                        or (WailsSessionSecurityPrivate.hitCancelledElsewhere
+                            and WailsSessionSecurityPrivate.hitCancelledElsewhere(target, sender, hitAt))
                     then
                         return
                     end

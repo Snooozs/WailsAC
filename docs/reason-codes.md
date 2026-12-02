@@ -321,3 +321,4 @@ hinter dem Code steht ein Name, den der Server oder ein Kunde braucht (Resource,
 | V293 | AntiVehicleHijack: Kontrolle über ein leeres Fahrzeug neben einem anderen Spieler aus der Ferne übernommen |
 | V294 | AntiVehicleHijack: Ein Fahrzeug gelöscht, in dem ein anderer Spieler kurz zuvor saß |
 | V295 | SuspiciousDropReason: Disconnect-Grund eines Spielers enthält einen Eintrag aus der Liste verdächtiger Drop-Gründe (Grund angehängt) |
+| V296 | AntiLoadInjection: Mindestens drei vom Client gemeldete Aufrufstellen (Datei, Zeile, Funktionsstart, Native) passen nicht zur Server-Kopie der Datei; Datei seit Resource-Start unverändert, kein zweiter Spieler mit Abweichung in derselben Datei (Resource angehängt) |

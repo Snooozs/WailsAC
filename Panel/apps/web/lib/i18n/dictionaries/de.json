@@ -917,7 +917,6 @@
  "Profile and security settings": "Profil- und Sicherheitseinstellungen",
  "Projectiles": "Projektile",
  "Protect against event triggering exploits": "Vor Exploits durch Event-Auslösung schützen",
- "Protect all Lua files except fxmanifest.lua and stuff/clientloader/clientloader.lua. Keep the clientloader unchanged; it runs separately in each installed resource.": "Schütze alle Lua-Dateien außer fxmanifest.lua und stuff/clientloader/clientloader.lua. Lass den Clientloader unverändert; er läuft separat in jeder installierten Resource.",
  "Protected network events": "Geschützte Netzwerk-Events",
  "Protection problem": "Schutzproblem",
  "Protocol or policy upgrade required": "Protokoll- oder Richtlinien-Upgrade erforderlich",
@@ -1388,5 +1387,7 @@
  "Until {0}": "Bis {0}",
  "Up to {0} files, {1} in total": "Bis zu {0} Dateien, insgesamt {1}",
  "Version {0} created": "Version {0} erstellt",
- "View stats for {0}": "Statistiken für {0} ansehen"
+ "View stats for {0}": "Statistiken für {0} ansehen",
+ "Protect all Lua files except fxmanifest.lua. shared.lua and clientloader.lua come out of the build already protected; do not run them through Luraph.": "Schütze alle Lua-Dateien außer fxmanifest.lua. shared.lua und clientloader.lua kommen bereits geschützt aus dem Build; lass sie nicht durch Luraph laufen.",
+ "Detects cheat menus that slip their code into your resources while they load. Works together with Anti Code Injection. Test on staging first, and restart a resource after editing its files.": "Erkennt Cheat-Menüs, die ihren Code beim Laden in deine Resources schmuggeln. Arbeitet zusammen mit Anti Code Injection. Teste zuerst auf einem Testserver und starte eine Resource neu, nachdem du ihre Dateien geändert hast."
 }

@@ -93,6 +93,7 @@ WailsSessionSecurityPrivate.logOnlyTransportFaults = {
     ingame_admin_rate_exceeded = true,
     installed_holder_rate_exceeded = true,
     installed_intent_rate_exceeded = true,
+    callsite_attest_rate_exceeded = true,
 }
 
 AddEventHandler(Wails.internalEvent('wails:transport:v2:violation'), function(
@@ -2827,6 +2828,11 @@ exports('CheckInstalledHttpRequest', function(url)
         'HTTP request',
         normalized:match('^[^?]+') or '<invalid-url>'
     )
+end)
+
+exports('ReportCancelledHit', function(sender, hitGlobalId)
+    if not WailsSessionSecurityPrivate.isLiveInstalledHookResource(trustedGetInvokingResource()) then return false end
+    return WailsSessionSecurityPrivate.recordCancelledHit(sender, hitGlobalId) == true
 end)
 
 exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind, payload)

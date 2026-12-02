@@ -197,7 +197,7 @@ test("the switch guide names every detection the Configuration page explains", {
     .trim();
   const normalized = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
   const knowledge = normalized(WAILS_SUPPORT_KNOWLEDGE);
-  const notYetPublic = new Set(["DevMode", "AutoUpdate", "AutoClientLoader", "AntiESP", "WailsConnectionLogs", "BanHologram", "BlockedIPs"]);
+  const notYetPublic = new Set(["DevMode", "AutoUpdate", "AutoClientLoader", "AntiESP", "WailsConnectionLogs", "BanHologram", "BlockedIPs", "AntiLoadInjection"]);
   for (const key of keys) {
     if (notYetPublic.has(key) || key.startsWith("WhiteListed")) continue;
     const label = labels[key] ?? humanize(key);

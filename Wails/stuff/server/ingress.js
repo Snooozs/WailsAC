@@ -3738,6 +3738,27 @@ registerPrivateExport('wailsBlacklist', (reason, requestId) =>
 // Resource integrity: Lua owns the trusted LoadResourceFile read; this captured Node crypto
 // binding reduces each exact file to SHA-256 before JSON/WebSocket serialization. The Panel derives
 // expected digests independently from its immutable signed release bundle.
+// Callsite attestation: when did a resource file change on disk (seconds), so server.lua never judges a file
+// that was edited after its resource started (clients still run the old bytes). -1 when it cannot tell.
+registerPrivateExport('wailsFileModifiedAt', (resource, relativePath) => {
+    try {
+        if (typeof resource !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(resource)
+            || typeof relativePath !== 'string' || relativePath.length < 1 || relativePath.length > 256
+            || relativePath.includes('..') || relativePath.includes('\0') || /^[\\/]/.test(relativePath)) {
+            return -1;
+        }
+        const root = global.GetResourcePath(resource);
+        if (typeof root !== 'string' || root.length < 1) return -1;
+        const base = nodePath.resolve(root);
+        const target = nodePath.resolve(base, relativePath);
+        if (target !== base && !target.startsWith(base + nodePath.sep)) return -1;
+        const stat = nodeFs.statSync(target);
+        return stat.isFile() ? Math.floor(stat.mtimeMs / 1000) : -1;
+    } catch (_) {
+        return -1;
+    }
+});
+
 registerPrivateExport('wailsHashIntegrityContent', (content) => {
     if (typeof content !== 'string'
         || Buffer.byteLength(content, 'utf8') > MAX_INTEGRITY_FILE_BYTES) {
@@ -3892,6 +3913,9 @@ const WailsTransportV2 = (() => {
         // Announcements of a script acting on another player or creating a networked entity, capped at
         // 12 per 10 s by client.lua. An overflow is only logged, like the holder mirror.
         installed_intent: Object.freeze({ maxBytes: 1024, burst: 40 }),
+        // Callsite attestation (beta): batches of at most 64 call sites, at most 8 per 10 s from client.lua.
+        // An overflow is only logged; a lost batch costs a comparison, never a join.
+        callsite_attest: Object.freeze({ maxBytes: 16 * 1024, burst: 16 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
     // Keep carrier names within conservative lengths while retaining distinct lanes for selective
@@ -4292,6 +4316,9 @@ const WailsTransportV2 = (() => {
         }
         if (!kindBudget.ok && kindBudget.error === 'message_kind_rate_exceeded' && message.t === 'installed_intent') {
             return { ok: false, authenticated: false, error: 'installed_intent_rate_exceeded' };
+        }
+        if (!kindBudget.ok && kindBudget.error === 'message_kind_rate_exceeded' && message.t === 'callsite_attest') {
+            return { ok: false, authenticated: false, error: 'callsite_attest_rate_exceeded' };
         }
         if (!kindBudget.ok) {
             // A valid peer can exceed a rate bucket because of queue retries or a rolling-deploy

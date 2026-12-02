@@ -1217,6 +1217,7 @@
         reportAndBanPlayer(src, detectionType, reason, false)
         return true
     end
+    WailsSessionSecurityPrivate.laneBan = ban
 
     local function exceedsRate(src, category, limit, windowMs)
         src = validPlayer(src)
@@ -1265,6 +1266,8 @@
         aggregateRateWindows[src] = nil
         entityCounts[src] = nil
         invincibleShots[src] = nil
+        WailsSessionSecurityPrivate.cancelledHits[src] = nil
+        WailsSessionSecurityPrivate.callsiteAttestation.players[src] = nil
         spoofedBulletStrikes[src] = nil
         projectileOwnerStrikes[src] = nil
         weaponBlacklistStrikes[src] = nil
