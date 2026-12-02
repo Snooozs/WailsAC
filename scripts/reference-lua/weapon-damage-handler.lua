@@ -137,9 +137,9 @@
             and IsPedAPlayer(hitEntity) and validPlayer(NetworkGetEntityOwner(hitEntity)) or nil
         if hitPlayerTarget == sender then hitPlayerTarget = nil end
         if DEV and hitPlayerTarget then
-            logPlayerDev(sender, ('hit player %d weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s willKill=%s held=%s'):format(
+            logPlayerDev(sender, ('hit player %d weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s component=%s willKill=%s held=%s'):format(
                 hitPlayerTarget, weaponType % 4294967296, tostring(damage), tostring(data.overrideDefaultDamage),
-                tostring(flags), tostring(damageType), tostring(parentGlobalId), tostring(data.willKill),
+                tostring(flags), tostring(damageType), tostring(parentGlobalId), tostring(hitComponent), tostring(data.willKill),
                 tostring(senderPed ~= 0 and GetSelectedPedWeapon(senderPed) or nil)
             ))
         end

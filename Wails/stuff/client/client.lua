@@ -18937,6 +18937,7 @@ end, 'noClipV1V15')
     local OUTFIT = {
         components = { 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11 },
         props = { 0, 1, 2, 6, 7 },
+        knockableProps = { [0] = true, [1] = true },
         everyCycles = 1, cycles = 0,
         witnessWindowMs = 4000,
         settleAfterVehicleMs = 5000,
@@ -18994,7 +18995,8 @@ end, 'noClipV1V15')
         end
         for _, slot in Trusted.ipairs(OUTFIT.props) do
             local was, now = base.props[slot], sig.props[slot]
-            if (was[1] ~= now[1] or was[2] ~= now[2]) and not (slot == 0 and helmetExempt) then
+            local knockedOff = OUTFIT.knockableProps[slot] == true and now[1] < 0
+            if (was[1] ~= now[1] or was[2] ~= now[2]) and not (slot == 0 and helmetExempt) and not knockedOff then
                 props[#props + 1] = slot
             end
         end

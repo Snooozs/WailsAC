@@ -18704,11 +18704,6 @@ end)()
         stateHitSpacingMs = 1000,
         rareHitStrikes = 2,
         rareHitWindowMs = 30000,
-        headComponent = 20,
-        headshotSamples = 20,
-        headshotLimit = 17,
-        headshotMinDistance = 20.0,
-        headshotMaxAgeMs = 300000,
         notAimingMinDistance = 10.0,
         aimStrikes = 3,
         aimWindowMs = 20000,
@@ -18721,7 +18716,6 @@ end)()
         hitStrikeAt = {},
         hitRate = {},
         massKills = {},
-        headshots = {},
         stateBagTightLimits = { topEntries = 10, nodes = 64, depth = 4, stringBytes = 8192 },
         stateBagLooseLimits = { topEntries = 2048, nodes = 16384, depth = 12, stringBytes = 262144 },
         stateBagCookie = nil,
@@ -19847,7 +19841,6 @@ end)()
         serverLaneState.vehicleHitRate[src] = nil
         serverLaneState.vehicleDamage[src] = nil
         serverLaneState.massKills[src] = nil
-        serverLaneState.headshots[src] = nil
         serverLaneState.remoteSpawnPending[src] = nil
         serverLaneState.remoteSpawnLastStrike[src] = nil
         serverLaneState.projectileLaunches[src] = nil
@@ -22091,35 +22084,6 @@ end)()
                     ('Hit a player %.0f degrees above/below a steady camera'):format(off))
             end
         end
-        if range >= 120 and distance >= lane.headshotMinDistance then
-            local targetVehicleOk, targetVehicle = pcall(GetVehiclePedIsIn, hitEntity, false)
-            if targetVehicleOk and targetVehicle == 0 then
-                local ring = lane.headshots[sender]
-                if not ring or ring.epoch ~= epoch then
-                    ring = { epoch = epoch, hits = {} }
-                    lane.headshots[sender] = ring
-                end
-                local hits = ring.hits
-                hits[#hits + 1] = { at = now, head = hitComponent == lane.headComponent }
-                while #hits > lane.headshotSamples
-                    or (#hits > 0 and P.timerElapsed(now, hits[1].at) > lane.headshotMaxAgeMs)
-                do
-                    table.remove(hits, 1)
-                end
-                if #hits >= lane.headshotSamples then
-                    local heads = 0
-                    for index = 1, #hits do
-                        if hits[index].head then heads = heads + 1 end
-                    end
-                    if heads >= lane.headshotLimit then
-                        CancelEvent()
-                        lane.headshots[sender] = nil
-                        ban(sender, 'AntiAimlessHits', 'Player tried to land aimless hits (V237)')
-                        return true
-                    end
-                end
-            end
-        end
         return false
     end
 
@@ -22532,9 +22496,9 @@ end)()
             and hitOwner or nil
         if hitPlayerTarget == sender then hitPlayerTarget = nil end
         if DEV and hitPlayerTarget then
-            logPlayerDev(sender, ('hit player %d weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s willKill=%s held=%s'):format(
+            logPlayerDev(sender, ('hit player %d weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s component=%s willKill=%s held=%s'):format(
                 hitPlayerTarget, weaponType % 4294967296, tostring(damage), tostring(data.overrideDefaultDamage),
-                tostring(flags), tostring(damageType), tostring(parentGlobalId), tostring(data.willKill),
+                tostring(flags), tostring(damageType), tostring(parentGlobalId), tostring(hitComponent), tostring(data.willKill),
                 tostring(senderPed ~= 0 and GetSelectedPedWeapon(senderPed) or nil)
             ))
         end

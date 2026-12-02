@@ -12,7 +12,7 @@ dahintersteckt steht nur hier. Eine Handlung steht als Verb (`Player tried to sp
 - Eine neue Nummer und ihre Zeile hier kommen im selben Commit.
 - Eine entfernte Nummer wandert in die Zeile „Retired“.
 
-Retired: V3, V6, V10, V12, V16
+Retired: V3, V6, V10, V12, V16, V237
 
 ## NoClip
 
@@ -262,7 +262,6 @@ hinter dem Code steht ein Name, den der Server oder ein Kunde braucht (Resource,
 | V234 | AntiRemoteKill: … against players, … times |
 | V235 | AntiIllegalHits: More than … player hits per second with weapon …, … times |
 | V236 | AntiIllegalHits: Killed … different players within …ms |
-| V237 | AntiAimlessHits: … of the last … player hits at …m+ were headshots |
 | V238 | AntiVehicleExplode: … against vehicles, … times |
 | V239 | AntiVehicleExplode: Vehicle fell from … to … health after … hits, … times |
 | V240 | AntiKill: Illegal damage payload weapon=… damage=… flags=… |

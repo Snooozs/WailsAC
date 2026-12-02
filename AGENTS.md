@@ -4364,7 +4364,10 @@ deployed/getestet.
   ehrliche Änderung unerklärt aussieht (Fehlban-Risiko, vom Owner akzeptiert). Deshalb urteilt die Lane nur, solange jede gestartete Resource mit
   Client-Code integriert ist (`Trusted.UninstrumentedClientCode`, derselbe Check wie bei `AntiFreeCamInput`);
   C# oder `IgnoredScripts` pausieren sie. Weitere Fehlalarm-Schutzmaßnahmen: Prop 0 im Fahrzeug und 5 s danach
-  (das Spiel setzt Helme selbst), Komponente 5 nie, Ped-/Modellwechsel, Tod, Cutscene, Charakterwechsel und
+  (das Spiel setzt Helme selbst), ein Hut oder eine Brille (Prop 0/1), die wegfällt (seit 2026-12-02, Owner-Freigabe
+  nach Regel Nr. 2: das Spiel schlägt sie bei Treffern und Faustschlägen selbst vom Kopf, Fehlkick auf Crimelife
+  direkt nach zwei Schlägen; ein Menü kann diese zwei Teile damit unbemerkt entfernen, Aufsetzen und Tauschen
+  werden weiter beurteilt), Komponente 5 nie, Ped-/Modellwechsel, Tod, Cutscene, Charakterwechsel und
   jede Lücke > 3 s setzen nur die Baseline neu; nach 3 Resets pro Minute parkt sich die Lane 5 min, damit sie nie
   gegen ein Script ankämpft, das sein eigenes Outfit immer wieder setzt (oder gegen einen Spieler in einer
   Bypass-Gruppe, dessen Report der Server verwirft). Die sieben Natives bleiben bewusst
@@ -4564,9 +4567,12 @@ deployed/getestet.
   4 verschiedene Spieler tödlich getroffen in 3 s (sofort Ban). `AntiAimlessHits` (nur Handwaffen aus
   `weaponRangeNames`, nur zu Fuß): `IsPlayerFreeAiming` false ab 10 m, Opfer mehr als 120° hinter der
   Ped-Blickrichtung ab 5 m, stabile Kamera mehr als 45° über/unter dem Opfer ab 10 m (Pitch mit dem
-  90°-Versatz aus AntiTelemetrySpoof, `killCamera` zeichnet dafür auch den Pitch auf), je 3 in 20 s;
-  17 von 20 Treffern ab 20 m am Kopf (`hitComponent` 20, nie auf ein Opfer im Fahrzeug, 5 min Fenster)
-  -> Ban. Client im `CEventNetworkEntityDamage`-Zweig, nach den bestehenden Bullet-/Fuß-Filtern:
+  90°-Versatz aus AntiTelemetrySpoof, `killCamera` zeichnet dafür auch den Pitch auf), je 3 in 20 s.
+  **Die Kopfschuss-Quote (V237: 17 von 20 Treffern ab 20 m am Kopf) ist seit 2026-12-02 entfernt** (Owner-Freigabe
+  nach Regel Nr. 2, Fehlkick eines ehrlichen Spielers auf Crimelife, dessen Kopfschuss-System Kopftreffer belohnt):
+  sie maß nur Treffsicherheit und trennt einen guten Spieler nicht von einem Aimbot. Ein Aimbot, der nur Kopftreffer
+  landet und sonst sauber zielt, bleibt für diesen Schalter unsichtbar. V237 ist verbrannt. Die Dev-Zeile
+  `hit player …` trägt seitdem `component=`. Client im `CEventNetworkEntityDamage`-Zweig, nach den bestehenden Bullet-/Fuß-Filtern:
   `AntiAimlessHits` wenn weder Free-Aim noch Lock-on (`IsPlayerTargettingAnything`, das der Server
   nicht sieht) noch Aim-Cam noch Schuss; `AntiWallHits` wenn Map-Kollision (Flag 1) jede Linie von Kopf
   und Mündung zu Kopf, Brust und Becken des Opfers blockiert (je 3 in 10/20 s). `AntiIllegalHits` im

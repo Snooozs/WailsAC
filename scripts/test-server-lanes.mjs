@@ -2033,7 +2033,7 @@ do
     local function hitWorld()
         reset()
         serverLaneState.hitStrikeAt, serverLaneState.hitRate = {}, {}
-        serverLaneState.massKills, serverLaneState.headshots = {}, {}
+        serverLaneState.massKills = {}
         -- Shooter faces +X (heading 270); victims 50m east unless moved.
         player(1, 101, { netId = 1001, pos = vec(0, 0, 0), heading = 270.0 })
         for src = 2, 6 do player(src, 100 + src, { netId = 1000 + src, pos = vec(50, src, 0) }) end
@@ -2168,27 +2168,8 @@ do
     check('a level camera is never judged', cancelled + #bans, 0)
 
     hitWorld()
-    for index = 1, 20 do clock = clock + 400 aimless(2, { component = index <= 16 and 20 or 3 }) end
-    check('16 of 20 headshots is below the limit', #bans, 0)
-    hitWorld()
-    for index = 1, 19 do clock = clock + 400 aimless(2, { component = 20 }) end
-    check('the headshot ratio waits for the full window', #bans, 0)
-    clock = clock + 400
-    check('the twentieth headshot is cancelled', aimless(2, { component = 20 }), true)
-    check('17 of 20 headshots ban', bans[1] and bans[1].detection, 'AntiAimlessHits')
-    hitWorld()
-    entities[102].pos = vec(15, 0, 0)
     for _ = 1, 25 do clock = clock + 400 aimless(2, { component = 20 }) end
-    check('headshots at close range are never counted', #bans, 0)
-    hitWorld()
-    entities[102].vehicle = 998
-    for _ = 1, 25 do clock = clock + 400 aimless(2, { component = 20 }) end
-    check('headshots on a victim in a vehicle are never counted', #bans, 0)
-    hitWorld()
-    for _ = 1, 10 do clock = clock + 400 aimless(2, { component = 20 }) end
-    clock = clock + 400000
-    for _ = 1, 10 do clock = clock + 400 aimless(2, { component = 20 }) end
-    check('headshots older than five minutes drop out of the window', #bans, 0)
+    check('a perfect headshot ratio is skill, never a ban (V237 retired)', cancelled + #bans, 0)
 end
 killWorld()
 for _ = 1, 4 do shot({ weaponDamage = 999999, damageType = 5 }) end

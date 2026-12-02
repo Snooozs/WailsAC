@@ -276,6 +276,20 @@ reset()
 step(dress())
 check('other props are never excused by the helmet rule', step(dress({ p1 = { 3, 0 } }), { helmetExempt = true }), 'restore')
 
+-- The game knocks a hat or glasses off on its own when the ped is hit or punched; losing one is not a change.
+reset()
+step(dress({ p0 = { 4, 1 }, p1 = { 2, 0 } }))
+check('a hat knocked off is the game', step(dress({ p1 = { 2, 0 } })), 'same')
+check('and the bare head becomes the baseline', OUTFIT.base.props[0][1], -1)
+check('glasses knocked off are the game', step(dress()), 'same')
+check('putting the hat back without a script is judged', step(dress({ p0 = { 4, 1 } })), 'restore')
+reset()
+step(dress({ p0 = { 4, 1 } }))
+check('swapping one hat for another is judged', step(dress({ p0 = { 5, 1 } })), 'restore')
+reset()
+step(dress({ p2 = { 1, 0 } }))
+check('losing an earpiece is still judged', step(dress()), 'restore')
+
 -- Anything that is not a steady, readable, living ped resets the baseline instead of judging.
 reset()
 step(dress())

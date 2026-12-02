@@ -137,11 +137,6 @@
         stateHitSpacingMs = 1000,
         rareHitStrikes = 2,
         rareHitWindowMs = 30000,
-        headComponent = 20,
-        headshotSamples = 20,
-        headshotLimit = 17,
-        headshotMinDistance = 20.0,
-        headshotMaxAgeMs = 300000,
         notAimingMinDistance = 10.0,
         aimStrikes = 3,
         aimWindowMs = 20000,
@@ -154,7 +149,6 @@
         hitStrikeAt = {},
         hitRate = {},
         massKills = {},
-        headshots = {},
         stateBagTightLimits = { topEntries = 10, nodes = 64, depth = 4, stringBytes = 8192 },
         stateBagLooseLimits = { topEntries = 2048, nodes = 16384, depth = 12, stringBytes = 262144 },
         stateBagCookie = nil,
@@ -1280,7 +1274,6 @@
         serverLaneState.vehicleHitRate[src] = nil
         serverLaneState.vehicleDamage[src] = nil
         serverLaneState.massKills[src] = nil
-        serverLaneState.headshots[src] = nil
         serverLaneState.remoteSpawnPending[src] = nil
         serverLaneState.remoteSpawnLastStrike[src] = nil
         serverLaneState.projectileLaunches[src] = nil
