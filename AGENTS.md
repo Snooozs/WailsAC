@@ -6540,12 +6540,18 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
 
 ## Build & Obfuscation
 
+- Unter Linux startet `./dist/build-wails-resource.sh` denselben Produktionsbuild wie die
+  Windows-`.bat`. Nach `npm ci` im Repo-Root genügt der Aufruf aus einem beliebigen
+  Arbeitsverzeichnis. Fehlt das native Binary, baut das Skript es mit Cargo aus dem Nachbar-Repo
+  `Wails-Obfuscator`. `WAILS_OBFUSCATOR_BIN` kann auf ein vorhandenes Binary zeigen.
+  Unterstützt es `--minify` noch nicht, erzeugt `--legacy-luraph` die Upload-Dateien für alle vier Lua-Chunks.
+
 - Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
   anwenden. **Ausnahme `stuff/shared/shared.lua` und `stuff/clientloader/clientloader.lua`**
   (shared.lua: Owner-Entscheidung 2026-11-02; clientloader.lua schloss sich 2026-11-05 aus demselben
   Grund an — Owner-Auftrag „clientloader auch mit unserem obf"; beides nicht ausgerollt, nie auf
   einem FXServer gelaufen): `npm run build:resource` obfuskiert beide mit dem Wails Obfuscator
-(`../Wails-Obfuscator/target/release/WailsObfuscator.exe`, `WAILS_OBFUSCATOR_BIN` überschreibt;
+(`../Wails-Obfuscator/target/release/WailsObfuscator` unter Linux, unter Windows mit `.exe`;
 fehlt die Datei, bricht der Build ab). Grund-Flag-Kombination für beide `--target fivem --encstr
 --volatile-consts --minify` (`scripts/shared-obfuscation.mjs`s `DEFAULT_OBFUSCATOR_FLAGS`,
 Funktionen generisch: `obfuscateWithWailsObfuscator`, `inputForWailsObfuscator`); `clientloader.lua`
