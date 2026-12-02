@@ -4556,6 +4556,23 @@ deployed/getestet.
   dem Ban); die Vorfallliste wird per Referenz gehalten und erst beim Durchlauf gelesen, weil ein
   Blackhole die meisten Autos erst nach dem Ban-Aufruf desselben Scans meldet. Tests:
   `test-server-lanes.mjs`.
+- **`SilentAimV2` (Stand 2026-12-02, von Claude; Owner-Auftrag nach Regel Nr. 2 mit Doppelbestätigung, eigener
+  Beta-Schalter, aus, auch für neue Lizenzen über `UNTESTED_NEW_DETECTIONS`; nie auf einem FXServer oder Client
+  gelaufen).** Anlass: `SilentAim` (V49–V53) urteilt nur im `CEventGunShotBulletImpact`-Zweig und nur, wenn der
+  Einschlag ≤ 3 m neben einem Spieler liegt und dessen Schaden ≤ 50 ms alt ist; ein Silent Aim, der nur das
+  Schadensziel umlenkt, schlägt dort ein, wo der Spieler wirklich zielt, und wird nie beurteilt. V2 folgt einem
+  älteren, nach Owner-Angabe wirksamen Script: Jeder eigene Schuss (`CEventGunShot`, vor dem 25-ms-Duplikat-Return)
+  merkt sich `GetEntityPlayerIsFreeAimingAt` (Ring von 8). Ein Kugeltreffer auf einen Spieler
+  (`CEventNetworkEntityDamage`, zu Fuß, ab 5 m, nicht Schrotflinte/Wurf/Schwer/Nahkampf, kein Ragdoll, kein Drive-by,
+  kein offener `weapon`-Grant) ist erklärt, wenn ein Schuss der letzten 300 ms auf das Opfer oder sein Fahrzeug
+  zeigte, das Fadenkreuz beim Treffer darauf liegt oder ein Lock-on (`IsPlayerTargettingEntity`, neu gepinnt) es hält.
+  Ohne eigenen Schuss in den 300 ms wird nicht geurteilt (fail-open). 6 unerklärte von den letzten 8 Treffern binnen
+  30 s melden V297 (Server: `clientReportActionCategories` wie `SilentAim`). Grenzen (`suite.silentAimV2`) sind
+  geschätzt, nicht gemessen. **Offen:** Fehlalarme durch Streuung, Ping, Treffer durch einen Spieler hindurch auf einen
+  zweiten; ein Menü, das `GetEntityPlayerIsFreeAimingAt` fälscht, entgeht V2; ob `CEventGunShot` bei Dauerfeuer jeden
+  Schuss liefert. Die alte Lane schreibt im DevMode (höchstens alle 2 s pro Grund) `SilentAim skipped a hit: …`, V2 bei
+  jedem unerklärten Treffer `SilentAimV2 hit on a player the crosshair was not on (k/6 …)`. Test:
+  `scripts/test-silent-aim-v2.mjs` (echte Lua-VM, 22 Fälle, 10 Mutationen).
 - **Anti-Kill-Erweiterung (Stand 2026-09-28, von Claude; nach Regel Nr. 2 autorisiert, drei neue
   Schalter, alle aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Server:
   `serverLaneState.judgeIllegalHit` im `weaponDamageEvent`, nur Kugeltreffer auf einen anderen Spieler,

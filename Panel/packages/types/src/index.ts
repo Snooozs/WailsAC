@@ -673,7 +673,7 @@ export const DETECTION_GROUPS = [
   {
     title: "Special / Beta",
     items: [
-      "SilentAim", "Magneto", "AntiAttachVehicles", "Anti-Invincible V2",
+      "SilentAim", "SilentAimV2", "Magneto", "AntiAttachVehicles", "Anti-Invincible V2",
       "SpawnVehicleAI", "SpawnPedAI", "SuspiciousDropReason", "AntiPlayerCrasher", "ChatCrashPayload",
       "StateBagCrashPayload", "ForcedAnimationBlock",
     ],
@@ -683,6 +683,7 @@ export const DETECTION_GROUPS = [
 export const BETA_DETECTION_TYPES = new Set<string>([
   "AntiDevTools",
   "SilentAim",
+  "SilentAimV2",
   "Magneto",
   "AntiAttachVehicles",
   "Anti-Invincible V2",
@@ -709,6 +710,7 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   SpawnParticle: false,
   AttachedParticle: false,
   SilentAim: false,
+  SilentAimV2: false,
   Magneto: false,
   "Anti-Invincible V2": false,
   AntiDevTools: false,
@@ -849,7 +851,7 @@ export const UNVERIFIED_DETECTIONS: readonly string[] = [
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiNativeHookSpoof",
   "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits",
   "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit",
-  "AntiResourceHijack", "AntiVehicleExplode", "AntiNoCombatDamages", "AntiNoRecoil", "AntiLoadInjection",
+  "AntiResourceHijack", "AntiVehicleExplode", "AntiNoCombatDamages", "AntiNoRecoil", "AntiLoadInjection", "SilentAimV2",
 ];
 
 /** Client-created entities never carry server provenance: an installed hook mints an entity intent
@@ -865,7 +867,7 @@ export const CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS: readonly string[] = [
 
 /** Beta detections that have not run on a test server yet: off for a new license too (Regel Nr. 2), until the
  * owner has tested them and removes them from this list. */
-export const UNTESTED_NEW_DETECTIONS: readonly string[] = ["AntiLoadInjection"];
+export const UNTESTED_NEW_DETECTIONS: readonly string[] = ["AntiLoadInjection", "SilentAimV2"];
 
 /** Every other detection, Beta included, starts on for a new license (owner decision 2026-10-21). */
 export const NEW_LICENSE_DISABLED_DETECTIONS: readonly string[] = [
@@ -1269,7 +1271,7 @@ export const BAN_HOLOGRAM_SETTING_MIN_VERSION = "0.4.26";
  * as BAN_HOLOGRAM_SETTING_MIN_VERSION: at least the version this change is actually published as,
  * and the resource goes out before the Panel (Regel Nr. 4 in AGENTS.md). */
 export const ANTI_ESP_SETTING_MIN_VERSION = "0.4.27";
-export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit", "AntiResourceHijack", "AntiVehicleExplode", "AntiLoadInjection"];
+export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit", "AntiResourceHijack", "AntiVehicleExplode", "AntiLoadInjection", "SilentAimV2"];
 
 /** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
  * but retain explicit runtime guards so a rolling deployment or malformed test fixture cannot

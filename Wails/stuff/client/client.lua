@@ -591,7 +591,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetCurrentPedWeapon', 'GetBestPedWeapon', 'GetWeaponObjectFromPed',
     'GetWeaponRecoilShakeAmplitude', 'GetAmmoInClip', 'GetMaxAmmo',
     'GetEntityPlayerIsFreeAimingAt', 'NetworkGetPlayerIndexFromPed', 'IsEntityAPed',
-    'IsPedAPlayer', 'IsPlayerFreeAiming', 'GetPedLastWeaponImpactCoord', 'IsBulletInArea',
+    'IsPedAPlayer', 'IsPlayerFreeAiming', 'IsPlayerTargettingEntity', 'GetPedLastWeaponImpactCoord', 'IsBulletInArea',
     'GetVehicleEngineHealth', 'GetVehicleFuelLevel', 'IsVehicleParachuteActive', 'GetVehicleDoorLockStatus',
     'RegisterCommand', 'RegisterKeyMapping',
     'IsScreenFadedOut', 'IsScreenFadingIn', 'IsScreenFadingOut',
@@ -11811,6 +11811,10 @@ end)
 
 ;(function()
     local suite = {
+        silentAimV2 = {
+            minDistance = 5.0, shotWindowMs = 300, shotSamples = 8,
+            hitWindowMs = 30000, hitSamples = 8, unexplainedLimit = 6,
+        },
         states = {
             lastCoords = nil,
             lastCoordsAt = 0,
@@ -11878,6 +11882,8 @@ end)
                 recentHits = {},
                 totalSuspiciousShots = 0,
             },
+            silentAimTarget = { shots = {}, hits = {} },
+            silentAimDiag = {},
             aimReferenceCamRot = nil,
             aimReferenceHeading = 0,
             aimLastFov = 0,
@@ -13337,6 +13343,7 @@ end)
             recentHits = {},
             totalSuspiciousShots = 0,
         }
+        state.silentAimTarget = { shots = {}, hits = {} }
         state.aimReferenceCamRot = nil
         state.aimReferenceHeading = 0
         state.aimLastFov = 0
@@ -14075,6 +14082,15 @@ end)
         end
     end
 
+    function suite.silentAimSkip(reason)
+        if not clientDevMode then return end
+        local diag = suite.states.silentAimDiag
+        local now = native('GetGameTimer', 0)
+        if diag[reason] ~= nil and (now - diag[reason]) % 4294967296 < 2000 then return end
+        diag[reason] = now
+        Trusted.devLog('SilentAim skipped a hit: ' .. reason)
+    end
+
     local function handleLegacyGameEvent(eventName, eventData, directShooter)
         if native('GetInvokingResource', nil) ~= nil then return end
         if Trusted.type(eventName) ~= 'string' then return end
@@ -14166,7 +14182,8 @@ end)
             local antiKill = enabled('AntiKill')
             local aimlessHits = enabled('AntiAimlessHits')
             local wallHits = enabled('AntiWallHits')
-            if not (antiKill or aimlessHits or wallHits) then return end
+            local silentAimV2 = enabled('SilentAimV2')
+            if not (antiKill or aimlessHits or wallHits or silentAimV2) then return end
             if native('DoesEntityExist', false, victim) ~= true
                 or native('IsPedAPlayer', false, victim) ~= true
             then
@@ -14177,6 +14194,73 @@ end)
             then
                 return
             end
+            if silentAimV2 and not hasGrant('weapon') then
+                local target = suite.states.silentAimTarget
+                local limits = suite.silentAimV2
+                local hitAt = native('GetGameTimer', 0)
+                local group = native('GetWeapontypeGroup', 0, weaponHash)
+                local shooterCoords = native('GetEntityCoords', nil, ped)
+                local victimCoords = native('GetEntityCoords', nil, victim)
+                local judged = group ~= native('GetHashKey', 0, 'GROUP_SHOTGUN')
+                    and group ~= native('GetHashKey', 0, 'GROUP_THROWN')
+                    and group ~= native('GetHashKey', 0, 'GROUP_HEAVY')
+                    and group ~= native('GetHashKey', 0, 'GROUP_MELEE')
+                    and native('IsPedRagdoll', false, ped) ~= true
+                    and native('IsPedDoingDriveby', false, ped) ~= true
+                    and shooterCoords ~= nil and victimCoords ~= nil
+                    and #(shooterCoords - victimCoords) >= limits.minDistance
+                local victimVehicle = judged and native('GetVehiclePedIsIn', 0, victim, false) or 0
+                local recentShot, explained = false, false
+                if judged then
+                    for index = 1, #target.shots do
+                        local shot = target.shots[index]
+                        if (hitAt - shot.at) % 4294967296 <= limits.shotWindowMs then
+                            recentShot = true
+                            if shot.entity ~= 0 and (shot.entity == victim or shot.entity == victimVehicle) then
+                                explained = true
+                            end
+                        end
+                    end
+                end
+                if recentShot and not explained then
+                    local playerId = native('PlayerId', -1)
+                    local aimOk, aiming, aimEntity = Trusted.pcall(
+                        privatePinnedNative('GetEntityPlayerIsFreeAimingAt'), playerId
+                    )
+                    if aimOk and (aiming == true or aiming == 1)
+                        and (aimEntity == victim or (victimVehicle ~= 0 and aimEntity == victimVehicle))
+                    then
+                        explained = true
+                    elseif native('IsPlayerTargettingEntity', false, playerId, victim) == true then
+                        explained = true
+                    end
+                end
+                if recentShot then
+                    local hits = target.hits
+                    for index = #hits, 1, -1 do
+                        if (hitAt - hits[index].at) % 4294967296 > limits.hitWindowMs then
+                            Trusted.table.remove(hits, index)
+                        end
+                    end
+                    hits[#hits + 1] = { at = hitAt, unexplained = not explained }
+                    while #hits > limits.hitSamples do Trusted.table.remove(hits, 1) end
+                    local unexplained = 0
+                    for index = 1, #hits do
+                        if hits[index].unexplained then unexplained = unexplained + 1 end
+                    end
+                    if not explained then
+                        Trusted.devLog(Trusted.string.format(
+                            'SilentAimV2 hit on a player the crosshair was not on (%d/%d of the last %d hits)',
+                            unexplained, limits.unexplainedLimit, #hits
+                        ))
+                    end
+                    if #hits >= limits.hitSamples and unexplained >= limits.unexplainedLimit then
+                        target.hits = {}
+                        report('SilentAimV2', 'Player tried to use silent aim (V297)')
+                    end
+                end
+            end
+            if not (antiKill or aimlessHits or wallHits) then return end
             if aimlessHits then
                 local playerId = native('PlayerId', -1)
                 if native('IsPlayerFreeAiming', true, playerId) ~= true
@@ -14305,6 +14389,8 @@ end)
                 or not native('HasEntityBeenDamagedByWeapon', false, victim, weapon, 0)
             then
                 state.shotFired = false
+                suite.silentAimSkip(not victim and 'no player within 3 m of the impact'
+                    or 'victim in a vehicle or not damaged by this weapon')
                 return
             end
             local damageAt = native('GetTimeOfLastPedWeaponDamage', 0, victim, weapon)
@@ -14312,6 +14398,7 @@ end)
                 or (now - damageAt) % 4294967296 > 50
             then
                 state.shotFired = false
+                suite.silentAimSkip('victim damage not registered within 50 ms')
                 return
             end
             clearLastWeaponDamage(victim)
@@ -14326,6 +14413,7 @@ end)
             local distanceToVictim = #(shooterCoords - victimCoords)
             if distanceToVictim < 4.0 or distanceToVictim > 250.0 or (shot.mouseVelocity or 0) > 100 then
                 state.shotFired = false
+                suite.silentAimSkip('distance outside 4-250 m or fast mouse')
                 return
             end
             local weaponGroup = native('GetWeapontypeGroup', 0, weapon)
@@ -14448,6 +14536,19 @@ end)
         suite.states.lastShotAt = gunshotAt
         if weapon == 0 or weapon == -1569615261 then return end
         Trusted.ownArmedSeenAt = gunshotAt
+        if enabled('SilentAimV2') then
+            local target = suite.states.silentAimTarget
+            local aimOk, aiming, aimEntity = Trusted.pcall(
+                privatePinnedNative('GetEntityPlayerIsFreeAimingAt'), native('PlayerId', -1)
+            )
+            local shots = target.shots
+            shots[#shots + 1] = {
+                at = gunshotAt,
+                entity = aimOk and (aiming == true or aiming == 1) and Trusted.type(aimEntity) == 'number'
+                    and aimEntity or 0,
+            }
+            while #shots > suite.silentAimV2.shotSamples do Trusted.table.remove(shots, 1) end
+        end
 
         local ammo = native('GetAmmoInPedWeapon', -1, ped, weapon)
         local clipCallOk, hasClip, clip = Trusted.pcall(privatePinnedNative('GetAmmoInClip'), ped, weapon)

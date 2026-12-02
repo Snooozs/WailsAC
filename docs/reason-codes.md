@@ -321,3 +321,4 @@ hinter dem Code steht ein Name, den der Server oder ein Kunde braucht (Resource,
 | V294 | AntiVehicleHijack: Ein Fahrzeug gelöscht, in dem ein anderer Spieler kurz zuvor saß |
 | V295 | SuspiciousDropReason: Disconnect-Grund eines Spielers enthält einen Eintrag aus der Liste verdächtiger Drop-Gründe (Grund angehängt) |
 | V296 | AntiLoadInjection: Mindestens drei vom Client gemeldete Aufrufstellen (Datei, Zeile, Funktionsstart, Native) passen nicht zur Server-Kopie der Datei; Datei seit Resource-Start unverändert, kein zweiter Spieler mit Abweichung in derselben Datei (Resource angehängt) |
+| V297 | SilentAimV2: Von den letzten 8 Kugeltreffern auf Spieler (zu Fuß, ab 5 m, keine Schrotflinte) zielte das Fadenkreuz bei mindestens 6 weder beim Schuss (300 ms davor) noch beim Treffer auf das Opfer oder sein Fahrzeug und kein Lock-on lag darauf (30 s Fenster) |

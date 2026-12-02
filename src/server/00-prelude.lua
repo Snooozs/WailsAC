@@ -328,6 +328,7 @@ local WailsSessionSecurityPrivate = {
         AntiInfiniteStamina = { stamina = true }, AntiInputBox = { ui = true },
         AntiLuaMenu = { ui = true }, AntiVoiceExploits = { voice = true },
         AimBot = { camera = true }, SilentAim = { camera = true, weapon = true },
+        SilentAimV2 = { camera = true, weapon = true },
         ExplosiveBullets = { weapon = true }, AntiNoRecoil = { weapon = true },
         AntiAmmoCheating = { weapon = true }, InfiniteAmmo = { weapon = true }, AntiNoReload = { weapon = true },
         AntiWeaponDamagesModifier = { weapon = true }, AntiWeaponComponentModifier = { weapon = true },

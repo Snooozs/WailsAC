@@ -438,6 +438,7 @@
   "Detects revive menus.",
   "Detects shooting from impossible distances. Servers with modified weapon ranges keep it off.",
   "Detects shooting through walls. Test on staging first.",
+  "Detects silent aim: hits on players the crosshair was not on. Test on staging first.",
   "Detects spawned weapons. Change the weapon lists while the server is empty.",
   "Detects vehicles that take no damage.",
   "Deutsch",

@@ -224,7 +224,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Aim & Hits",
     description: "Aimbots and hits that cannot happen legitimately",
     detections: [
-      "AimBot", "SilentAim", "AntiKill", "AntiSpoofedBullets", "AntiIllegalHits", "AntiAimlessHits",
+      "AimBot", "SilentAim", "SilentAimV2", "AntiKill", "AntiSpoofedBullets", "AntiIllegalHits", "AntiAimlessHits",
       "AntiWallHits", "AntiLongRangeHits", "AntiHitboxModifier",
     ],
   },
@@ -649,6 +649,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiThreadInjection") {
     return "Detects cheat menus starting their own code inside your resources. Test on staging first.";
+  }
+  if (key === "SilentAimV2") {
+    return "Detects silent aim: hits on players the crosshair was not on. Test on staging first.";
   }
   if (key === "AntiLoadInjection") {
     return "Detects cheat menus that slip their code into your resources while they load. Works together with Anti Code Injection. Test on staging first, and restart a resource after editing its files.";

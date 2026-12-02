@@ -591,7 +591,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetCurrentPedWeapon', 'GetBestPedWeapon', 'GetWeaponObjectFromPed',
     'GetWeaponRecoilShakeAmplitude', 'GetAmmoInClip', 'GetMaxAmmo',
     'GetEntityPlayerIsFreeAimingAt', 'NetworkGetPlayerIndexFromPed', 'IsEntityAPed',
-    'IsPedAPlayer', 'IsPlayerFreeAiming', 'GetPedLastWeaponImpactCoord', 'IsBulletInArea',
+    'IsPedAPlayer', 'IsPlayerFreeAiming', 'IsPlayerTargettingEntity', 'GetPedLastWeaponImpactCoord', 'IsBulletInArea',
     'GetVehicleEngineHealth', 'GetVehicleFuelLevel', 'IsVehicleParachuteActive', 'GetVehicleDoorLockStatus',
     'RegisterCommand', 'RegisterKeyMapping',
     'IsScreenFadedOut', 'IsScreenFadingIn', 'IsScreenFadingOut',

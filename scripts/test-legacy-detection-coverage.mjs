@@ -683,7 +683,7 @@ assert.ok(speedStrike, "the SpeedHack confirm call must remain greppable");
 const damageBranch = client.indexOf("if eventName == 'CEventNetworkEntityDamage' then");
 assert.ok(damageBranch > -1, "the damage witness needs its own event branch");
 {
-  const body = client.slice(damageBranch, damageBranch + 7000);
+  const body = client.slice(damageBranch, damageBranch + 12000);
   assert.match(body, /GetWeaponDamageType', 0, weaponHash\) ~= 3/);
   assert.match(body, /IsPedInAnyVehicle', false, ped, false\) == true/);
   assert.ok(
@@ -1595,7 +1595,7 @@ console.log("Legacy detection Alt->Neu coverage matrix: PASS");
 // origin->target line blocked, and the unarmed-gunshot check is on foot and for this ped only.
 {
   const branch = client.slice(client.indexOf("if eventName == 'CEventNetworkEntityDamage' then"));
-  const body = branch.slice(0, 7000);
+  const body = branch.slice(0, 12000);
   assert.ok(body.indexOf("GetWeaponDamageType") < body.indexOf("'client-not-aiming'"), "aim witness only on bullet damage");
   assert.match(body, /native\('IsPlayerTargettingAnything', true, playerId\) ~= true/);
   assert.match(body, /confirm\(\s*'AntiAimlessHits', 'client-not-aiming', 3, 10000,[\s\S]{0,120}'weapon'\s*\)/);
