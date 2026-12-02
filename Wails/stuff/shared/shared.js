@@ -229,6 +229,10 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
   const rpcHandlerAny = /\b(?:RegisterServerCallback|CreateCallback|registerServerCallback|createCallback)\s*\(/g;
   const rpcHandlerReferenceAny = /\b(?:RegisterServerCallback|CreateCallback|registerServerCallback|createCallback)\b/g;
   const luaRuntimeLoaderAny = /\b(?:require|dofile|loadfile|load)\s*\(/g;
+  // A resource's own loader that runs code under a single-@ chunk name of its own ("@core/x.lua")
+  // instead of "@@clientloader: <path>": shared.lua cannot tie those frames to a declared file.
+  const ownChunkLoader = /\bload(?:string)?\s*\(\s*[^,()]+,\s*\(?\s*["']@(?!@)/;
+  let customLoader = false;
   const jsRuntimeLoaderAny = /\b(?:require|import)\s*\(|\bimport\s+(?:[^;\r\n]+?\s+from\s+)?['"`]/g;
 
   for (const file of collected.files) {
@@ -253,6 +257,7 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
     if (sourceBytes.length >= 4 && sourceBytes.subarray(0, 4).toString("latin1") === "FXAP") continue;
     const runtime = file.relative.toLowerCase().endsWith(".lua") ? "lua" : "js";
     if (inClient) {
+      if (runtime === "lua" && !customLoader && ownChunkLoader.test(source)) customLoader = true;
       const outgoingCallsites = countCallSites(source, outgoingAny);
       const eventCalls = collectLiteralCalls(source, file.relative, runtime,
         runtime === "lua" ? luaOutgoingPatterns : jsOutgoingPatterns,
@@ -301,7 +306,7 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
     sourceHash: hash.digest("hex"), outgoing, handlers, rpcOutgoing, rpcHandlers,
     dynamicOutgoing: Math.min(4096, dynamicOutgoing),
     dynamicHandlers: Math.min(4096, dynamicHandlers),
-    truncated, mysqlProvider, sourceFiles: collected.files,
+    truncated, mysqlProvider, sourceFiles: collected.files, customLoader,
   };
 }
 
@@ -961,7 +966,7 @@ async function runInstaller(input) {
       const scanResult = scanResourceSecurityInventory(
         nodeFs, nodePath, nodeCrypto, effectiveResource, resourcePath, manifestPath, baseManifest,
       );
-      const { sourceFiles, ...scan } = scanResult;
+      const { sourceFiles, customLoader, ...scan } = scanResult;
       const runtimePlanResult = buildManagedRuntimePlan(
         effectiveResource,
         sourceFiles,
@@ -1008,6 +1013,9 @@ async function runInstaller(input) {
         trustedBootstrapIgnored: status === "ignored" && HARD_IGNORED_RESOURCES.has(normalizedName),
         ...catalogScan,
       });
+      if (customLoader && status === "instrumented" && summary.clientLoader.warnings.length < 64) {
+        summary.clientLoader.warnings.push({ resource: name, reason: "custom_loader_detected" });
+      }
       // The clientloader ships file bytes to load(); an escrowed file is ciphertext.
       const eligibleForAutoClientLoader = autoClientLoaderEnabled
         && status === "instrumented"

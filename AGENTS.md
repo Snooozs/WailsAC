@@ -2514,6 +2514,29 @@ deployed/getestet.
   der Kundenresources senden danach Events, es erscheinen keine `decoy_route`-/`plaintext_route`-
   Meldungen für ehrliche Spieler, und `restart Wails` lässt Events nach wenigen Sekunden wieder durch.
   Mutationstest und Verhaltensvektoren: `scripts/test-routing-secret.mjs` (24 Mutationen).
+- **Eigene Client-Loader brauchen die `@@clientloader:`-Konvention (Stand 2026-12-02, von Claude; nur Diagnose, kein
+  Urteil; nicht ausgerollt).** Lädt eine Resource ihren Client-Code selbst per `load()` unter einem Chunk-Namen ihrer
+  eigenen Resource (`"@core/clientcode/x.lua"`), stuft `provenance.classify` jeden Frame als `forged-file` ein (Pfad nicht
+  deklariert): jede bewachte Native, jedes `TriggerEvent` und jedes `CreateThread` daraus ist `AntiCodeInjection`/
+  `AntiThreadInjection`, und ihre Server-Events scheitern an der Callsite-Inventur (`unverified-callsite`). Gefunden an
+  einem Crimelife-`core` (Code als Lua-Strings in `server_script`s, per `TriggerLatentClientEvent` geschickt); die
+  Prod-Bans zeigen dasselbe Muster bei einem Gangwar-Server (`resource gw`). Unterstützt ist: Chunk-Name
+  `@@clientloader: <pfad>`, jeder geladene Pfad im `clientloader {}`-Block und die Datei unter genau diesem Pfad auf der
+  Platte (nicht in `files {}`, dann bleibt sie serverseitig) mit denselben Zeilennummern wie der ausgeführte Code. Der
+  Installer erkennt den Fall jetzt heuristisch (`load(`/`loadstring(` mit einem Chunk-Namen-Argument, das mit genau
+  einem `@` beginnt, in einer Client-Lua-Datei einer instrumentierten Resource) und meldet die Warnung
+  `custom_loader_detected`; `server.lua` druckt die Anleitung in die Konsole. `@@`-Chunks (ox_lib, esx_lib, die
+  Konvention) und `load()` ohne Chunk-Namen lösen nichts aus. Warnungsart im Validator von `ingress.js` eingetragen.
+  Bewusst **nicht** geändert: `managedCallerInfo` akzeptiert jeden `@<eigene Resource>/`-Chunk als eigene Datei,
+  `provenance.check` nicht. Ihn zu verschärfen würde aus einem verworfenen Event eine `AntiCodeInjection`-Meldung machen.
+  Test: `test-shared-installer.mjs` (fünf Loader-Formen, ignorierte Resource).
+- **txAdmin-Chat-Vorschläge erreichen den Chat (2026-12-02, von Claude; nicht ausgerollt).** Wails blockierte jedes lokale
+  `TriggerEvent` von `monitor` in einen Netz-Handler, also auch txAdmins `chat:addSuggestion`/`chat:removeSuggestion`
+  (Westside: 37 Drops, txAdmin-Befehle fehlten in der Chat-Autovervollständigung). `foreignLocalDispatchBlocked` lässt
+  genau `chat:addSuggestion`, `chat:addSuggestions` und `chat:removeSuggestion` mit `GetInvokingResource() == 'monitor'`
+  durch; alles andere aus `monitor` (auch `chat:addMessage`) bleibt blockiert. Ein lokaler Trigger betrifft nur den
+  eigenen Client, Vorschläge sind reine UI. Test: `test-shared-installer.mjs`, Pin in
+  `test-legacy-detection-coverage.mjs`.
 - **Der Auto Clientloader konvertiert keine Resource, die vor Wails gestartet ist** (Owner-Vorgabe
   2026-09-23). `ingress.js` hält beim Laden (erstes Wails-Script) fest, welche Resources schon
   `started`/`starting` sind — `server.cfg` davor oder als Abhängigkeit vorher gestartet — und merkt
@@ -2850,6 +2873,15 @@ deployed/getestet.
     gebunden und enden beim Stopp von `monitor`.
   * **Schalter:** `WailsSessionSecurityPrivate.ENFORCE_TXADMIN_BRIDGE` steht auf `true` (Owner-Freigabe). Auf
     `false` loggt die Brücke nur `txAdmin bridge would excuse …`.
+  * **Freecam-Nachlauf nur für AntiFreeCam (2026-12-02, von Claude; Owner-Freigabe nach Regel Nr. 2 mit
+    Doppelbestätigung; nur Lua-VM, nicht ausgerollt).** Anlass: zwei V70-Fehlbans auf Westside Semi Rp am 2026-11-24,
+    beide Team-Mitglieder im txAdmin-Noclip, Ban-Kontext mit noch aktivem Nachlauf. Der Client meldet V70 während des
+    Noclips laufend, das Meldebudget riss (`detection_report_rate_exceeded`), die Meldungen kamen erst nach Noclip-Ende
+    an; der `fall`-Nachlauf kennt `camera` nicht. Jetzt setzt das Ende von Noclip und Spectate `state.freeCamUntil`
+    (`txAdminLimits.freeCamTrailMs`, 30 s), und `hasClientReportActionWindow` entschuldigt damit **nur** `AntiFreeCam`.
+    Die Kategorie `camera` endet weiter sofort mit dem Noclip, damit AimBot und SilentAim (beide `camera`) nach dem
+    Noclip nicht 30 s frei sind. Restwert: ein Admin darf 30 s nach seinem txAdmin-Noclip eine Freecam benutzen. Test:
+    `test-txadmin-bridge.mjs` (drei neue Mutationen).
   * **Grenzen.** `txsv:logger:menuEvent` ist ein internes txAdmin-Event (gelesen an txAdmin 8.1.1 und master,
     2026-11-11); ändert ein Artifact es, greift die Brücke still nicht mehr und Staff braucht wieder die
     Bypass-Gruppe. Die Kategorien sind breiter als eine Liste benannter Detections: ein Admin im Godmode ist

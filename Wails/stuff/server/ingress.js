@@ -1313,6 +1313,7 @@ function validateSharedInstallerResult(value) {
         'started_before_wails',
         'monitor_guard_unwritable',
         'stale_clientloader_state',
+        'custom_loader_detected',
     ]);
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const result = {};

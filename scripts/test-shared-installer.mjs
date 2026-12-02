@@ -1833,7 +1833,9 @@ const witnessProvenanceResults = runLuaVector(`
   load("return function() SetEntityHealth(5, 150) end", "@@managed_resource/client/status.lua")()()
   local revived = 0
   RegisterNetEvent('esx_ambulancejob:revive', function() revived = revived + 1 end)
-  RegisterNetEvent('chat:addSuggestion', function() end)
+  local suggested, chatted = 0, 0
+  RegisterNetEvent('chat:addSuggestion', function() suggested = suggested + 1 end)
+  RegisterNetEvent('chat:addMessage', function() chatted = chatted + 1 end)
   local function localTrigger(eventName, sender)
     invokingResource = sender
     for _, callback in ipairs(callbacks[eventName] or {}) do callback() end
@@ -1844,20 +1846,22 @@ const witnessProvenanceResults = runLuaVector(`
   local foreignWithinThrottle = #foreign
   clock = clock + 6000
   localTrigger('chat:addSuggestion', 'monitor')
+  localTrigger('chat:addMessage', 'monitor')
+  localTrigger('chat:addSuggestion', 'other_running')
   localTrigger('esx_ambulancejob:revive', 'other_running')
   localTrigger('esx_ambulancejob:revive', 'restarting')
   localTrigger('esx_ambulancejob:revive', 'instrumented_peer')
   local foreignFromLegit = #foreign
   localTrigger('esx_ambulancejob:revive', 'ghost_runtime')
   return ownResult, reportsAfterOwn, injectedResult, table.concat(observed, ','), table.concat(reports, ','),
-    foreignWithinThrottle, foreignFromLegit, table.concat(foreign, ','), revived
-`, 9);
+    foreignWithinThrottle, foreignFromLegit, table.concat(foreign, ','), revived, suggested, chatted
+`, 11);
 assert.deepEqual(witnessProvenanceResults, [
   "moved", 0, "moved",
   "SetEntityCoords=nil,SetEntityCoords=true,SetPlayerModel=true,SetEntityHealth=true,SetEntityHealth=nil",
   "SetEntityCoords,SetPlayerModel,SetEntityHealth",
-  1, 1, "esx_ambulancejob:revive@monitor,esx_ambulancejob:revive@ghost_runtime", 1,
-], "injected witness natives are flagged and reported; only monitor and non-running senders of a blocked net event are");
+  1, 1, "esx_ambulancejob:revive@monitor,esx_ambulancejob:revive@ghost_runtime", 1, 1, 0,
+], "injected witness natives are flagged and reported; only monitor and non-running senders of a blocked net event are; txAdmin's own chat suggestions reach the chat resource, nothing else from monitor does");
 
 // Sprint, swim and move-rate multipliers: observed only above the default and at most once per 5s
 // per native (SetPedMoveRateOverride runs every frame); injected ones are flagged and reported.
@@ -5490,6 +5494,7 @@ assert.match(sharedJs, /if \(\/wails_auto_clientloader\|@Wails\\\/stuff\\\/clien
 assert.match(sharedJs, /summary\.clientLoader\.warnings\.push\(\{ resource: name, reason: "monitor_guard_unwritable" \}\);\s*\n\s*\}\s*\n\s*summary\.unchanged \+= 1;\s*\n\s*continue;/);
 for (const reason of [
   "existing_clientloader_detected", "started_before_wails", "monitor_guard_unwritable", "stale_clientloader_state",
+  "custom_loader_detected",
 ]) {
   assert.ok(sharedJs.includes(`reason: "${reason}"`), `shared.js must still push ${reason}`);
   assert.match(ingressJs, new RegExp(`'${reason}',`), `ingress.js must accept the ${reason} warning`);
@@ -6507,5 +6512,39 @@ try {
 // The read-only fix must stay an exception guard around the assignment, not a removal of the guard.
 assert.match(sharedJs, /try \{\n\s+globalThis\[timerName\] = function/,
   "the timer guard assignment must be wrapped so a read-only timer cannot abort shared.js");
+
+// A resource that load()s its own client code under a single-@ chunk name of its own gets a warning;
+// the @@clientloader convention, a @@library chunk and a plain load() without a chunk name do not.
+{
+  const loaderRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-custom-loader-"));
+  const make = (name, clientSource) => {
+    const dir = path.join(loaderRoot, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nclient_script 'client.lua'\n");
+    fs.writeFileSync(path.join(dir, "client.lua"), clientSource);
+    return {
+      name, path: dir, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
+      scripts: { client: ["client.lua"], server: [], shared: [] }, clientloader: { entries: [] },
+    };
+  };
+  const resources = [
+    make("selfloader", 'local chunk = load(file.code, ("@%s/%s"):format(resourceName, file.path), "t")\n'),
+    make("selfloader2", "local fn = load(code, '@selfloader2/client/x.lua')\n"),
+    make("conforming", 'local chunk = load(file.code, "@@clientloader: " .. file.path, "t")\n'),
+    make("library", "local chunk = load(text, ('@@ox_lib/%s/%s.lua'):format(m, ctx))\n"),
+    make("plain", "local fn = load(code)\nlocal other = load('return 1')\n"),
+  ];
+  const result = runInstaller(resources, [], "install", false);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(
+    result.clientLoader.warnings.filter((w) => w.reason === "custom_loader_detected").map((w) => w.resource).sort(),
+    ["selfloader", "selfloader2"],
+    "only a load() under the resource's own single-@ chunk name is a nonconforming custom loader",
+  );
+  const ignored = runInstaller([make("ignoredloader", 'load(c, ("@%s/x"):format(n))\n')], ["ignoredloader"], "install", false);
+  assert.deepEqual(ignored.clientLoader.warnings, [], "an ignored resource is never warned about");
+  fs.rmSync(loaderRoot, { recursive: true, force: true });
+}
+assert.match(serverLua, /warning\.reason == 'custom_loader_detected'/, "server.lua must print the custom loader warning");
 
 console.log("shared integration/child installer tests: PASS");

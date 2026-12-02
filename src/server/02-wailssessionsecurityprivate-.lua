@@ -1515,6 +1515,9 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
                 :format(tostring(warning.resource)))
         elseif type(warning) == 'table' and warning.reason == 'monitor_guard_unwritable' then
             logWarn('Could not write the txAdmin monitor manifest; injection guard for monitor is inactive.')
+        elseif type(warning) == 'table' and warning.reason == 'custom_loader_detected' then
+            logWarn(('%s loads its own client code with load() under a "@%s/..." chunk name. Wails cannot tie that code to a declared file, so it looks injected (AntiCodeInjection/AntiThreadInjection) and its server events are dropped. Use the chunk name "@@clientloader: <path>" and declare every loaded path in the clientloader {} manifest block, or add the resource to IgnoredScripts.')
+                :format(tostring(warning.resource), tostring(warning.resource)))
         elseif type(warning) == 'table' and warning.reason == 'stale_clientloader_state' then
             logWarn(('Discarded an outdated Auto Clientloader state in %s; its manifest no longer contains the Wails loader.')
                 :format(tostring(warning.resource)))

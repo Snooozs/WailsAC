@@ -1680,9 +1680,21 @@ else
         end)
     end
 
+    local txAdminChatSuggestionEvents = {
+        ['chat:addSuggestion'] = true, ['chat:addSuggestions'] = true, ['chat:removeSuggestion'] = true,
+    }
+    local function txAdminChatSuggestion(eventName)
+        if txAdminChatSuggestionEvents[eventName] ~= true or type(originalGetInvokingResource) ~= 'function' then
+            return false
+        end
+        local invokingOk, invokingResource = originalPcall(originalGetInvokingResource)
+        return invokingOk and invokingResource == 'monitor'
+    end
+
     local function foreignLocalDispatchBlocked(eventName)
         if not installedResourceCrossResourceLocalCallback(eventName)
             and localEventDispatchActive[eventName] ~= true
+            and not txAdminChatSuggestion(eventName)
         then
             reportForeignLocalTrigger(eventName)
             return true

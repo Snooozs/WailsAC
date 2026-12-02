@@ -1664,6 +1664,11 @@ function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detecti
         then
             return true
         end
+        if detectionType == 'AntiFreeCam' and txStates[target] ~= nil
+            and WailsSessionSecurityPrivate.txAdminExcusesFreeCam(target)
+        then
+            return true
+        end
     end
     local windows = WailsSessionSecurityPrivate.clientReportActionWindows[target]
     if type(windows) ~= 'table' then return false end
@@ -2339,7 +2344,7 @@ WailsSessionSecurityPrivate.txAdminUnknownActions = {}
 WailsSessionSecurityPrivate.txAdminLimits = {
     fallTrailMs = 30000, modeTrailMs = 3000, teleportMs = 8000, healMs = 8000, repairMs = 5000, deleteMs = 8000,
     spectateTrailMs = 8000, spectateSanityMs = 30000, spectateCheckMs = 2000, spectateMaxMs = 3600000,
-    maxBoosted = 256,
+    freeCamTrailMs = 30000, maxBoosted = 256,
 }
 WailsSessionSecurityPrivate.txAdminModeActions = {
     noclip = { movement = true, protection = true, appearance = true, camera = true, vehicle = true },
@@ -2394,6 +2399,7 @@ function WailsSessionSecurityPrivate.txAdminEndSpectate(target, reason)
     state.spectateSince = nil
     state.spectateCheckedAt = nil
     P.txAdminTrail(state, 'spectate', P.txAdminLimits.spectateTrailMs, GetGameTimer())
+    P.txAdminFreeCamTrail(state, GetGameTimer())
     pcall(P.noteScriptAction, target, 'txadmin', 'monitor', 'spectateEnd', reason, 'released')
     logPlayerDev(target, 'txAdmin spectate holder released: ' .. tostring(reason))
     return true
@@ -2456,6 +2462,30 @@ function WailsSessionSecurityPrivate.txAdminGrants(target, action) LPH_ATTRIBUTE
     end
     return granted
 end
+function WailsSessionSecurityPrivate.txAdminFreeCamTrail(state, now)
+    local P = WailsSessionSecurityPrivate
+    local untilAt = (now + P.txAdminLimits.freeCamTrailMs) % P.timerModulus
+    if state.freeCamUntil and not P.timerReached(now, state.freeCamUntil)
+        and P.timerDelta(state.freeCamUntil, untilAt) > 0
+    then
+        untilAt = state.freeCamUntil
+    end
+    state.freeCamUntil = untilAt
+end
+function WailsSessionSecurityPrivate.txAdminExcusesFreeCam(target) LPH_ATTRIBUTES(PRESET(FAST))
+    local P = WailsSessionSecurityPrivate
+    local state = P.txAdminStates[target]
+    if type(state) ~= 'table' or state.connectionEpoch ~= P.connectionEpochs[target]
+        or not state.freeCamUntil
+    then
+        return false
+    end
+    if P.timerReached(GetGameTimer(), state.freeCamUntil) then
+        state.freeCamUntil = nil
+        return false
+    end
+    return P.ENFORCE_TXADMIN_BRIDGE == true
+end
 function WailsSessionSecurityPrivate.txAdminBoostedVehicle(target)
     local P = WailsSessionSecurityPrivate
     if P.txAdminBoostedCount < 1 or P.ENFORCE_TXADMIN_BRIDGE ~= true then return false end
@@ -2517,6 +2547,7 @@ function WailsSessionSecurityPrivate.handleTxAdminMenuAction(target, action, all
         local previous = state.mode
         if previous == 'noclip' and data ~= 'noclip' then
             P.txAdminTrail(state, 'fall', limits.fallTrailMs, now)
+            P.txAdminFreeCamTrail(state, now)
         elseif previous and previous ~= data then
             P.txAdminTrail(state, previous, limits.modeTrailMs, now)
         end

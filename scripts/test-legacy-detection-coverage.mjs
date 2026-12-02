@@ -1018,7 +1018,11 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   // Since 2026-10-02 the report and drop sit in the virtualized half the pass-through handler calls
   // last in its condition chain, after the server and ignore checks.
   const blocked = sharedLua.slice(sharedLua.indexOf('local function foreignLocalDispatchBlocked(eventName)'));
-  assert.match(blocked.slice(0, 600), /localEventDispatchActive\[eventName\] ~= true\s*then\s*reportForeignLocalTrigger\(eventName\)\s*return true\s*end\s*return false/);
+  // txAdmin's own chat suggestions are the one sender/event pair let through (2026-12-02).
+  assert.match(blocked.slice(0, 600), /localEventDispatchActive\[eventName\] ~= true\s*and not txAdminChatSuggestion\(eventName\)\s*then\s*reportForeignLocalTrigger\(eventName\)\s*return true\s*end\s*return false/);
+  const chatAllow = sharedLua.slice(sharedLua.indexOf('local txAdminChatSuggestionEvents = {'), sharedLua.indexOf('local function foreignLocalDispatchBlocked(eventName)'));
+  assert.match(chatAllow, /\['chat:addSuggestion'\] = true, \['chat:addSuggestions'\] = true, \['chat:removeSuggestion'\] = true,\s*\}/);
+  assert.match(chatAllow, /return invokingOk and invokingResource == 'monitor'/);
   const guarded = sharedLua.slice(sharedLua.indexOf('local function guardedClientHandler(eventName, callback)'));
   // The blocked branch may log the drop (diagnostics only), but must still return without the callback.
   assert.match(guarded.slice(0, 1800), /if clientNetworkEvents\[eventName\] == true\s*and not authoritativeServerCallback\(\)\s*and not isIgnoredEvent\(eventName\)\s*and foreignLocalDispatchBlocked\(eventName\)\s*then\s*(?:dropDiagnostics\.report\([^\n]*\)\s*)?return\s*end\s*return callback\(\.\.\.\)/);

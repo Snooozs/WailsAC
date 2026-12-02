@@ -189,16 +189,24 @@ end
 check('another player is not excused', grant(7, 'movement'), false)
 check('another player window', window(7, 'NoClip'), false)
 
--- 4. leaving noclip keeps the fall covered for 30 s, the camera ends at once
+-- 4. leaving noclip keeps the fall covered for 30 s, the camera category ends at once;
+-- only AntiFreeCam keeps a 30 s trail (reports from the noclip arrive late), never AimBot/SilentAim
 menu(5, 'playerModeChanged', true, 'none')
 check('camera ends with noclip', grant(5, 'camera'), false)
 check('fall protection after noclip', grant(5, 'protection'), true)
 check('fall movement after noclip', grant(5, 'movement'), true)
+check('freecam trail after noclip', window(5, 'AntiFreeCam'), true)
+check('no aimbot trail after noclip', window(5, 'AimBot'), false)
+check('no silent aim trail after noclip', window(5, 'SilentAim'), false)
+check('no spectate trail after noclip', window(5, 'AntiSpectate'), false)
+check('freecam trail is not another player', window(7, 'AntiFreeCam'), false)
 clock = clock + 29000
 check('fall still covered at 29s', window(5, 'AntiInvincible'), true)
+check('freecam trail still at 29s', window(5, 'AntiFreeCam'), true)
 clock = clock + 2000
 check('fall trail over at 31s', grant(5, 'protection'), false)
 check('fall trail window over', window(5, 'NoClip'), false)
+check('freecam trail over at 31s', window(5, 'AntiFreeCam'), false)
 
 -- 5. godmode covers protection only, with a short trail
 reset()
@@ -327,8 +335,11 @@ check('end from another player keeps the state', P.txAdminStates[5].spectateSinc
 source = 5
 fire('txsv:req:spectate:end')
 check('end keeps a short trail', grant(5, 'movement'), true)
+check('spectate end keeps the freecam trail', window(5, 'AntiFreeCam'), true)
 clock = clock + 8100
 check('spectate over', grant(5, 'movement'), false)
+check('freecam trail outlives the spectate trail', window(5, 'AntiFreeCam'), true)
+check('aimbot never rides the freecam trail', window(5, 'AimBot'), false)
 menu(5, 'spectatePlayer', true, 7)
 pedHidden[1005] = nil
 clock = clock + 20000
@@ -565,6 +576,9 @@ assert.equal(noClipRow.withTxAdmin, 1);
 assert.match(formatBanContext(rows), /NoClip: [0-9]+ bans, [0-9]+ with script context/);
 
 const mutations = [
+  ['freecam trail only for AntiFreeCam', "if detectionType == 'AntiFreeCam' and txStates[target] ~= nil", "if txStates[target] ~= nil"],
+  ['freecam trail set on leaving noclip', "            P.txAdminFreeCamTrail(state, now)\n", "\n"],
+  ['freecam trail expires', "    if P.timerReached(GetGameTimer(), state.freeCamUntil) then", "    if false then"],
   ["delete vehicle becomes a vehicle grant",
     "        P.txAdminWindow(target, 'vehicle-delete', limits.deleteMs)",
     "        P.txAdminWindow(target, 'vehicle', limits.deleteMs)"],
