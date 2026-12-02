@@ -6542,7 +6542,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
 
 - Unter Linux startet `./dist/build-wails-resource.sh` denselben Produktionsbuild wie die
   Windows-`.bat`. Nach `npm ci` im Repo-Root genügt der Aufruf aus einem beliebigen
-  Arbeitsverzeichnis. Fehlt das native Binary, baut das Skript es mit Cargo aus dem Nachbar-Repo
+  Arbeitsverzeichnis. Fehlt ein natives Binary mit `--minify`, baut das Skript es mit Cargo
+  aus dem Nachbar-Repo
   `Wails-Obfuscator`. `WAILS_OBFUSCATOR_BIN` kann auf ein vorhandenes Binary zeigen.
   Unterstützt es `--minify` noch nicht, erzeugt `--legacy-luraph` die Upload-Dateien für alle vier Lua-Chunks.
 
