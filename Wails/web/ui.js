@@ -21,6 +21,11 @@
   const MAX_PLAINTEXT_BYTES = 120 * 1024;
   const MAX_QUEUED_CONTROL_FRAMES = 128;
   const SEND_QUEUE_LIMITS = { critical: 64, normal: 256, bulk: 512 };
+  // Every send waits for the control queue, and every control frame and every packet ends in a NUI
+  // fetch to Lua. A fetch Lua never answers used to stop the whole client->server channel without an
+  // error: the server only saw heartbeats stop and dropped the player ~15 s later. Bound both waits
+  // below that, so the hang reaches the server as a named status (control_failed / send_failed).
+  const NUI_CALL_TIMEOUT_MS = 12000;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const browserCapabilityBytes = new Uint8Array(32);
@@ -32,6 +37,7 @@
   let generation = 0;
   let controlQueue = Promise.resolve();
   let controlQueueDepth = 0;
+  let controlInFlight = 'idle';
   const sendQueues = { critical: [], normal: [], bulk: [] };
   let sendPumpRunning = false;
   let transportClosing = false;
@@ -109,6 +115,14 @@
     } else {
       replay.bitmap |= 1n << (replay.max - sequence);
     }
+  }
+
+  function withNuiTimeout(promise, label) {
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout:' + label)), NUI_CALL_TIMEOUT_MS);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
   }
 
   async function nuiCallback(name, body) {
@@ -380,12 +394,12 @@
       c: bytesToBase64(ciphertext),
     });
     if (frameJson.length > MAX_FRAME_JSON_BYTES) throw new Error('frame_too_large');
-    await nuiCallback('secure_transport_packet', {
+    await withNuiTimeout(nuiCallback('secure_transport_packet', {
       sessionId: active.id,
       eventName: active.c2sLanes[laneIndex],
       frameJson,
       delivery: data.delivery === 'latent' ? 'latent' : 'reliable',
-    });
+    }), 'packet:' + data.messageType);
   }
 
   async function decryptControl(data) {
@@ -442,6 +456,7 @@
     ) {
       throw new Error('control_plaintext');
     }
+    controlInFlight = message.t;
     await nuiCallback('secure_transport_control', {
       sessionId: active.id,
       lane: data.lane,
@@ -458,9 +473,17 @@
     }
     controlQueueDepth += 1;
     controlQueue = controlQueue
-      .then(operation)
+      .then(() => {
+        controlInFlight = statusCode === 'init_failed' ? 'init' : 'decrypt';
+        return withNuiTimeout(Promise.resolve().then(operation), statusCode === 'init_failed' ? 'init' : 'control')
+          .catch((error) => {
+            const message = error && error.message ? error.message : String(error);
+            throw new Error(message.startsWith('timeout:') ? 'timeout:' + controlInFlight : message);
+          });
+      })
       .catch((error) => reportStatus(statusCode, error && error.message ? error.message : String(error)))
       .then(() => {
+        controlInFlight = 'idle';
         controlQueueDepth -= 1;
       });
   }

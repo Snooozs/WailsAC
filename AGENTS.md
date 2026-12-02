@@ -1626,6 +1626,20 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach
   einem verschlüsselten `transport_ready`. Kommt das innerhalb 30s nie, wird fail-closed gedroppt,
   aber niemals gebannt: fehlende CEF/WebCrypto-Kompatibilität ist kein Cheat-Beweis.
+- **NUI-Callbacks haben ein Zeitlimit (Stand 2026-12-02, von Claude; Transport, keine Detection; nur Sandbox-Test,
+  nie auf einem FXServer gelaufen, nicht ausgerollt).** `pumpSends` wartet vor jeder Sendung auf `controlQueue`, und jeder
+  Control-Frame und jedes Paket endet in einem `fetch` an einen Lua-NUI-Callback. Ohne Zeitlimit hielt ein einziger nie
+  beantworteter Callback den ganzen Client→Server-Kanal still, ohne Fehler: Crimelife, Spieler toestring, vier Joins mit
+  erstem Heartbeat, `transport_ready`, zwei `routing secret confirmed`, danach kein Live-State, kein Holder, kein Heartbeat,
+  Kick nach ~15 s mit `heartbeat_stale_all_channels`. Ein anderer Spieler lief zur selben Zeit durch. Jetzt laufen beide
+  Wartestellen unter `NUI_CALL_TIMEOUT_MS` (12 s, darf `CLIENT_HEARTBEAT_MISS_THRESHOLD_MS` nicht überschreiten); ein
+  hängender Control-Frame meldet `control_failed` mit `timeout:<Nachrichtentyp>`, ein hängendes Paket `send_failed` mit
+  `timeout:packet:<Art>`, und die Warteschlange läuft weiter. `client.lua` reicht beide Codes unverändert über das statische
+  `wails:clientProtocolFailure` am NUI vorbei weiter; der Server loggt `Client rejected an authoritative protection update:
+  <code> (<detail>)` und trennt mit „Client protection update failed“. **Ob das toestrings Auslöser war, ist nicht belegt:**
+  bleibt das Log trotz dieses Builds stumm, hängt die NUI-Seite selbst (CEF/GPU, etwa beim Pre-Roll-Start direkt nach
+  `transport_ready` über `pushGameplayProof`), dann braucht es die `CitizenFX.log` des Spielers. Test:
+  `scripts/test-nui-callback-timeout.mjs` (echter Transport-Block aus `ui.js` gegen den echten `ingress.js`, zwei Mutationen).
 - **Priorisierte NUI-Sendewarteschlange.** Heartbeat und Detection-Reports (`critical`) überholen
   große Evidence/WebRTC-Nachrichten (`bulk`), damit ein legitimer Upload den Liveness-Watchdog
   nicht verhungern lässt. Wiederholtes `wails:requestInit` setzt weder Sequence-Zähler noch
