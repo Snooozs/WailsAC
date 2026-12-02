@@ -2759,6 +2759,7 @@ local trustedSessionState = {
     installedCameraActionAt = nil,
     installedOutfitActionAt = nil,
     installedPlateActionAt = nil,
+    installedMovement = nil,
     installedStaminaActionAt = nil,
     installedAmmoHolders = {},
     installedStateHolders = {},

@@ -2440,6 +2440,20 @@ if Trusted.registerInstalledActionExport then
         trustedSessionState.installedPlateActionAt = privatePinnedNative('GetGameTimer')()
         return true
     end
+    function Trusted.noteInstalledMovement(detail, now)
+        trustedSessionState.installedMovement = { at = now, x = detail.x, y = detail.y, used = false }
+    end
+    function Trusted.installedMovementRebase(coords, now)
+        local stamp = trustedSessionState.installedMovement
+        if Trusted.type(stamp) ~= 'table' or stamp.used or coords == nil then return false end
+        if (now - stamp.at) % 4294967296 > Trusted.INSTALLED_MOVEMENT_REBASE_MS then return false end
+        local dx, dy = coords.x - stamp.x, coords.y - stamp.y
+        if dx * dx + dy * dy > Trusted.INSTALLED_MOVEMENT_RADIUS * Trusted.INSTALLED_MOVEMENT_RADIUS then
+            return false
+        end
+        stamp.used = true
+        return true
+    end
     function Trusted.managedObservationResource(unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
@@ -2685,6 +2699,8 @@ if Trusted.registerInstalledActionExport then
     end
     -- END installed state holders
     Trusted.TUTORIAL_END_GRACE_MS = 10000
+    Trusted.INSTALLED_MOVEMENT_REBASE_MS = 5000
+    Trusted.INSTALLED_MOVEMENT_RADIUS = 12.0
     function Trusted.recordInstalledTutorialState(nativeName, unmanaged)
         local starting = nativeName == 'NetworkStartSoloTutorialSession'
         local resource = Trusted.managedObservationResource(starting and unmanaged or nil)
@@ -2766,6 +2782,7 @@ if Trusted.registerInstalledActionExport then
             trustedSessionState.installedCameraActionAt = now
             Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)
         end
+        if action == 'movement' then Trusted.noteInstalledMovement(detail, now) end
         if nativeName == 'SetWeaponRecoilShakeAmplitude' then
             return Trusted.recordInstalledRecoilState(invokingResource, detail)
         end

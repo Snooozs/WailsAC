@@ -1659,6 +1659,13 @@ end, 'noClipV1V15')
                         legacyNc.lastSample = coords
                         legacyNc.lastSampleAt = legacyNcNative('GetGameTimer', 0)
                         return
+                    elseif Trusted.installedMovementRebase(coords, legacyNcNative('GetGameTimer', 0)) then
+                        resetLegacyNc()
+                        legacyNc.ped = ped
+                        legacyNc.wasInVehicle = inVehicle
+                        legacyNc.lastSample = coords
+                        legacyNc.lastSampleAt = legacyNcNative('GetGameTimer', 0)
+                        return
                     end
 
                     local groundOk, foundGround, groundZ =

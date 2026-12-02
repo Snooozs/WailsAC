@@ -5093,6 +5093,17 @@ deployed/getestet.
   50 m), zählt der Server sie als Teleport-Strike; zwei Strikes in 8 s bannen. Ein Spieler, dessen
   Teleport bereits unbezeugt war, kann so durch den Reset gebannt werden. Lösung (Server-Witness für
   Wails-eigene Resets) braucht eine eigene Freigabe, weil sie die Teleport-Lane berührt.
+- **Script-Teleports setzen die Legacy-NoClip-Prüfung neu auf (Stand 2026-12-02, von Claude; Owner-Freigabe nach
+  Regel Nr. 2; nur Lua-VM, nie auf einem FXServer gelaufen).** Anlass: Crimelife, `core` versetzt Spieler per
+  `SetEntityCoordsNoOffset`, die nächste Probe von `legacyNoClipCheck` maß den Sprung von der alten sicheren Position aus,
+  zwei Teleports in 10 s = V31-Kick (die Beobachtung ging bis dahin nur an die Teleport-Lane des Servers). Jetzt merkt sich
+  `ObserveInstalledAction` für jede `movement`-Native einer integrierten Resource (nach Marker-6- und Herkunftsprüfung) das
+  Ziel lokal (`trustedSessionState.installedMovement`, kein Grant, nichts geht an den Server). Eine Probe höchstens
+  `Trusted.INSTALLED_MOVEMENT_REBASE_MS` (5 s) danach und horizontal höchstens `INSTALLED_MOVEMENT_RADIUS` (12 m, wie der
+  Client-Movement-Witness des Servers) vom Ziel verbraucht die Marke einmal und setzt die Prüfung zurück wie beim Ein-/Aussteigen
+  (`resetLegacyNc`, betrifft V21–V31). **Restrisiko:** Code in einer integrierten Resource kann sich so Teleports freischalten,
+  die diese Prüfung nicht sieht; die Server-Teleport-Lane und `noClipV1V15` sind unberührt. Test:
+  `scripts/test-installed-movement-rebase.mjs`.
 - NoClip-Proben dürfen den Spielerzustand nicht verändern. Insbesondere kein `SetEntityCoords` als
   Detection-Test. Einzige Ausnahme ist der Flag-Reset von V13/V14 (siehe „V13/V14: drei Flags, Reset bei
   Flag 1 und 2“ unten): er setzt die Position zurück und ist Durchsetzung, kein Test. Einzelne Client-Native-Mismatches brauchen zeitliche Bestätigung; Teleport,
