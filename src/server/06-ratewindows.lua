@@ -2557,58 +2557,69 @@
                                     or fastRunCandidate or slowNoClipCandidate
                                 local granted = movementCandidate
                                     and WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
-                                if granted then
-                                    serverMovementStrikes[src] = nil
-                                elseif teleportCandidate then
-                                    if not WailsSessionSecurityPrivate.consumeClientMovementWitness(src, current.position) then
-                                        ban(src, 'Teleport', 'Player tried to teleport (V198)')
+                                local returnedHome = movementCandidate and not granted and distance > 10
+                                    and type(current.speed) == 'number'
+                                    and math.abs(current.speed) < WailsSessionSecurityPrivate.returnHome.landedSpeed
+                                    and WailsSessionSecurityPrivate.returnedToRecentPosition(
+                                        src, current.ped, current.position, previous.sampledAt
+                                    )
+                                    and WailsSessionSecurityPrivate.consumeReturnHome(src, now)
+                                if returnedHome then
+                                    logPlayerDev(src, ('jump of %.0fm back to where the player stood moments ago, not judged'):format(distance))
+                                else
+                                    if granted then
+                                        serverMovementStrikes[src] = nil
+                                    elseif teleportCandidate then
+                                        if not WailsSessionSecurityPrivate.consumeClientMovementWitness(src, current.position) then
+                                            ban(src, 'Teleport', 'Player tried to teleport (V198)')
+                                        end
                                     end
-                                end
-                                if not granted and speedCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'speed', 4, 8000)
-                                    if confirmed then
-                                        ban(src, 'SpeedHack', 'Player tried to use speed hack (V200)')
+                                    if not granted and speedCandidate then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'speed', 4, 8000)
+                                        if confirmed then
+                                            ban(src, 'SpeedHack', 'Player tried to use speed hack (V200)')
+                                        end
+                                    elseif not granted and serverMovementStrikes[src] then
+                                        serverMovementStrikes[src].speed = nil
                                     end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src].speed = nil
-                                end
-                                if fallVelocityObserved or descentVelocityInconclusive then
-                                    if serverMovementStrikes[src] then
+                                    if fallVelocityObserved or descentVelocityInconclusive then
+                                        if serverMovementStrikes[src] then
+                                            serverMovementStrikes[src].noclip = nil
+                                        end
+                                    elseif not granted and verticalNoClipCandidate then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'noclip', 3, 10000)
+                                        if confirmed then
+                                            ban(src, 'NoClip', 'Player tried to use noclip (V201)')
+                                        end
+                                    elseif not granted and serverMovementStrikes[src] then
                                         serverMovementStrikes[src].noclip = nil
                                     end
-                                elseif not granted and verticalNoClipCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'noclip', 3, 10000)
-                                    if confirmed then
-                                        ban(src, 'NoClip', 'Player tried to use noclip (V201)')
+                                    if not granted and fastRunCandidate then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'fast-run',
+                                            serverLaneState.fastRunStrikes, serverLaneState.fastRunWindowMs)
+                                        if confirmed then
+                                            ban(src, 'AntiReplicatedFastRun', 'Player tried to use replicated fast run (V202)')
+                                        end
+                                    elseif not granted and serverMovementStrikes[src] then
+                                        serverMovementStrikes[src]['fast-run'] = nil
                                     end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src].noclip = nil
-                                end
-                                if not granted and fastRunCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'fast-run',
-                                        serverLaneState.fastRunStrikes, serverLaneState.fastRunWindowMs)
-                                    if confirmed then
-                                        ban(src, 'AntiReplicatedFastRun', 'Player tried to use replicated fast run (V202)')
+                                    if not granted and slowNoClipCandidate then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'slow-noclip',
+                                            serverLaneState.slowNoClipStrikes, serverLaneState.slowNoClipWindowMs)
+                                        if confirmed then
+                                            ban(src, 'NoClip', 'Player tried to use noclip (V203)')
+                                        end
+                                    elseif not granted and serverMovementStrikes[src] then
+                                        serverMovementStrikes[src]['slow-noclip'] = nil
                                     end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src]['fast-run'] = nil
-                                end
-                                if not granted and slowNoClipCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'slow-noclip',
-                                        serverLaneState.slowNoClipStrikes, serverLaneState.slowNoClipWindowMs)
-                                    if confirmed then
-                                        ban(src, 'NoClip', 'Player tried to use noclip (V203)')
+                                    if not granted and horizontalNoClipCandidate then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'noclip-horizontal', 3, 10000)
+                                        if confirmed then
+                                            ban(src, 'NoClip', 'Player tried to use noclip (V204)')
+                                        end
+                                    elseif not granted and serverMovementStrikes[src] then
+                                        serverMovementStrikes[src]['noclip-horizontal'] = nil
                                     end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src]['slow-noclip'] = nil
-                                end
-                                if not granted and horizontalNoClipCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'noclip-horizontal', 3, 10000)
-                                    if confirmed then
-                                        ban(src, 'NoClip', 'Player tried to use noclip (V204)')
-                                    end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src]['noclip-horizontal'] = nil
                                 end
                                 current.sampledAt = now
                                 trustedMovement[src] = current

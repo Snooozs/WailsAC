@@ -3353,10 +3353,24 @@ deployed/getestet.
   wurde vorher auf die Folgen hingewiesen: jeder Teleport einer Resource ohne Witness (C#, `IgnoredScripts`,
   nicht instrumentierte oder escrowte Scripts ohne Hook, Respawn, Aufzug, Interior) und jeder einzelne
   schlechte OneSync-Sample bannt sofort; Teleport war mit 24 von 25 aufgehobenen Bans schon vorher die
-  häufigste Fehlban-Art. **Nebenwirkung:** der V13/V14-Rücksetzer (Wails' eigenes `SetEntityCoords`) ist für den
-  Server ein unerklärter Sprung; liegt `safeCoords` weiter als die Hülle (mindestens 50 m), bannt er jetzt beim
-  ersten Mal. Ein Server-Witness für Wails' eigene Resets wäre eine eigene Freigabe. Test:
-  `test-teleport-settings.mjs`, Warp-/Hop-Vektoren in `test-server-lanes.mjs`.
+  häufigste Fehlban-Art. Test: `test-teleport-settings.mjs`, Warp-/Hop-Vektoren in `test-server-lanes.mjs`.
+  **Wails' eigener NoClip-Rücksetzer ist kein Teleport (2026-12-03, mit „bau alles“ freigegeben; nur Lua-VM).** V13/V14
+  setzen den Ped bei Flag 1 und 2 per `SetEntityCoords` auf die letzte geerdete Position zurück; das wäre seit dem
+  ersten-Sprung-Ban auf beiden Seiten ein Ban gewesen. Client: die Rücksetzstelle legt per
+  `Trusted.noteOwnMovementReset` eine Marke an, die nur die Lane `teleport` (V67) verbrauchen darf (`legacy` und
+  `variants` sind vorab als verbraucht markiert, sonst würde V13/V14 auf dem eigenen Reset neu ansetzen). Server, zu
+  Fuß: `returnedToRecentPosition` (Block hinter `victimSampleNearest`) beurteilt ein Bewegungs-Sample nicht, wenn der
+  Ped mehr als 10 m gesprungen ist, danach steht (replizierte Speed < 3 m/s) und innerhalb von 6 m (horizontal und in
+  der Höhe) eines Punkts landet, an dem `victimHistory` denselben Ped zu Fuß, nicht angehängt, in derselben
+  Verbindung 250 ms bis 15 s **vor dem vorigen Bewegungs-Sample** gesehen hat. Höchstens zweimal in 30 s
+  (`consumeReturnHome`, passend zu Flag 1 und 2), danach wird wieder geurteilt. Das Sample verändert keine Strike-Serie
+  (weder hinzufügen noch löschen); ein Server-Grant behält Vorrang und verbraucht nichts davon. Restwert: wer auf
+  anderem Weg weggekommen ist (NoClip, Speed), darf zweimal in 30 s an einen Punkt der letzten 15 s zurückspringen.
+  Test: `test-return-home.mjs` (19 Fälle, 11 Mutationen), V67-Teil in `test-installed-movement-rebase.mjs`.
+  **V67 (Client) liest seit demselben Tag dieselben Marken wie die NoClip-Lanes** (Lane `teleport`): ein Sprung an das
+  angekündigte Ziel eines integrierten Scripts (12 m, 5 s, an den Ped gebunden, Server-Marken erst nach einem Sprung
+  über 5 m) meldet nichts mehr. Vorher meldete V67 jeden solchen Client-Teleport und nur ein Server-Grant entschuldigte
+  ihn; ein meldendes Script soll aber nicht gebannt werden.
   **SpeedHack-Lane:** bei beobachtetem oder unklarem Sinkflug (`fallVelocityObserved`/
   `descentVelocityInconclusive`, dieselben wie im NoClip-Zweig) steigt die Skalar-Grenze von 15 auf
   60 m/s — exakt das `maxSpeed` des Client-Detektors für `Falling`/`Parachute`; `IsPedFalling`/
@@ -5097,10 +5111,8 @@ deployed/getestet.
   springend/ragdoll/im Wasser) zählt als Flag im gemeinsamen `universalWarns`-Zähler (30-s-Fenster).
   Flag 1 und 2 setzen den Ped per `SetEntityCoords` auf `safeCoords` (letzte geerdete Position) zurück,
   ohne Ban. Flag 3 bannt: als V13, wenn die Probe mehr als 10 m von `safeCoords` entfernt ist, sonst als
-  V14. Vorher bannte V13 bereits auf der ersten solchen Probe. **Offen:** der Reset ist eine
-  unangekündigte Positionsänderung. Liegt sie über der Teleport-Hülle der OneSync-Lane (mindestens
-  50 m), bannt der Server seit 2026-12-03 beim ersten Mal (vorher: zwei Strikes in 8 s). Lösung (Server-Witness für
-  Wails-eigene Resets) braucht eine eigene Freigabe, weil sie die Teleport-Lane berührt.
+  V14. Vorher bannte V13 bereits auf der ersten solchen Probe. Der Reset selbst wird seit 2026-12-03 weder von V67
+  noch von der OneSync-Teleport-Lane als Teleport gewertet (siehe „Wails' eigener NoClip-Rücksetzer ist kein Teleport“).
 - **Script-Teleports und NoClip.** `ObserveInstalledAction` merkt sich das Ziel integrierter Movement-Natives lokal.
   Server-Natives und erlaubte txAdmin-Aktionen mit Ziel senden zusätzlich `wails:movement-rebase` an das betroffene
   Ped. Der Client prüft Server-Herkunft, Sitzungstoken, Sequenz und Ped-Netz-ID; die Marke gilt erst bei einem

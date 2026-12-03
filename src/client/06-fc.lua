@@ -1169,6 +1169,7 @@ threadRuntime.create(function()
                 end
             elseif state.safeCoords then
                 privatePinnedNative('SetEntityCoords')(ped, state.safeCoords.x, state.safeCoords.y, state.safeCoords.z, false, false, false, false)
+                Trusted.noteOwnMovementReset(state.safeCoords, now, ped)
             end
         else
             state.safeCoords = coords

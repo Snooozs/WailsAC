@@ -886,7 +886,9 @@
                                 and teleportState.y == teleportState.y
                                 and Trusted.type(teleportState.z) == 'number'
                                 and teleportState.z == teleportState.z
-                            if teleportState.valid and previousFinite then
+                            local announced = Trusted.installedMovementRebase(coords, movementNow, ped, 'teleport',
+                                previousFinite and teleportState or nil)
+                            if teleportState.valid and previousFinite and not announced then
                                 local elapsedMs = (movementNow - teleportState.at) % 4294967296
                                 local dx = currentCoords.x - teleportState.x
                                 local dy = currentCoords.y - teleportState.y

@@ -120,7 +120,7 @@ Team permissions:
 - Keep webhook URLs secret and give wails.integration.* ACE rights only to resources that need them.`;
 
 const TUNING = `Tuning against false alarms (Configuration page; nothing here explains how detections work):
-- A pencil icon sits next to a few switches: Anti Lua Menu (whitelist the exact names your own scripts use), Anti-Vehicle Modifications (adjust the speed margin), Anti FreeCam (exempt trusted resource cameras; the resource needs the Wails integration) and Teleport (how strict it is).
+- A pencil icon sits next to a few switches: Anti Lua Menu (whitelist the exact names your own scripts use), Anti-Vehicle Modifications (adjust the speed margin), Anti FreeCam (exempt trusted resource cameras; the resource needs the Wails integration) and Teleport (how strict it is; only older Wails versions use it, newer ones ban on the first detection).
 - Health Detections has the field ClientReviveEvent: the revive event that Wails triggers to bring back players a banned cheater had killed. The default fits ESX (esx_ambulancejob:revive); QBCore servers enter hospital:client:Revive.
 - Vehicle, ped and object whitelists ship empty on purpose: fill them with the models your scripts really spawn before you switch the matching detection on. Model names and raw hashes both work. Custom weapons go into AddonWeapons.
 - Change weapon lists while the server is empty.

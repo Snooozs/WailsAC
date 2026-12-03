@@ -5,10 +5,11 @@
       Charakterauswahl, Aufzug/Interior, Garage, Impound, jeweils mit den Scripts des Servers: kein `Teleport
       (V196/V198)`; kommt einer, steht im Dev-Log `movement witness refused: …` mit dem Grund. (2) Ein C#- oder in
       `IgnoredScripts` stehendes Teleport-Script bannt jetzt beim ersten Mal: das ist gewollt, Owner vorher
-      informieren. (3) V13/V14-Rücksetzer (Hochflug beim Gehen) darf keinen Teleport-Ban nach sich ziehen; tut er es,
-      braucht der Rücksetzer einen Server-Witness. (4) Lag-Test (Paketverlust, kurzer Freeze): kein Ban. (5) Gegentest:
-      Menü-Teleport bannt beim ersten Sprung. (6) Danach den wirkungslosen Teleport-Stift im Panel entfernen oder
-      umbeschriften (erst Resource, dann Panel).
+      informieren. (3) V13/V14-Rücksetzer (Hochflug beim Gehen) zieht keinen Teleport-Ban nach sich (weder V67 noch
+      V198); im Dev-Log steht `jump of …m back to where the player stood moments ago, not judged`. (4) Ein integriertes
+      Client-Script, das teleportiert, löst kein V67 aus. (5) Lag-Test (Paketverlust, kurzer Freeze): kein Ban.
+      (6) Gegentest: Menü-Teleport bannt beim ersten Sprung. (7) Panel-Text am Teleport-Stift und Bot-Wissen sind
+      angepasst (erst Resource, dann Panel und Bot ausrollen).
 
 - [ ] **Livetest Script-Teleport-Rebase und V181-Holder (Stand 2026-12-03, nur Lua-VM).** Testbox, `NoClip`,
       `AntiTeleportInVehicle` und `AntiReplicatedPlayerFlags` an, DevMode an: (1) ein integriertes Client- und ein

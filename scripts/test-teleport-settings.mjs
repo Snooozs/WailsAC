@@ -13,7 +13,7 @@ function extract(start, end) {
 const validator = extract("function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)", "function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)");
 // On foot: the teleport candidate either consumes a client movement witness or bans (Owner 2026-12-03,
 // rule 2: the first unexplained jump bans on the whole fleet, TeleportDetectionThreshold no longer applies).
-const enforcement = extract("                                elseif teleportCandidate then\n", "\n                                if not granted and speedCandidate then");
+const enforcement = extract("                                    elseif teleportCandidate then\n", "\n                                    if not granted and speedCandidate then");
 assert.doesNotMatch(enforcement, /strikeState|TeleportDetectionThreshold/);
 // The vehicle-transition lane needs a whole lane and is pinned structurally: one ban, no series.
 assert.match(server, /logPlayerDev\(src, \('%s -> %s unexplained jump of %\.0fm at %\.0fm\/s'\)[\s\S]{0,160}?\n\s*ban\(src, 'Teleport', 'Player tried to teleport \(V196\)'\)/);

@@ -3,6 +3,8 @@
 // the next sample measured the jump from the old safe position and two such teleports in 10 s kicked him (V31).
 // ObserveInstalledAction stamps the target of an integrated movement native (after the marker and provenance
 // checks); a sample within 5 s and 12 m (horizontal) of that target consumes the stamp once and resets the check.
+// The same stamps keep the client teleport report V67 quiet for an announced jump, and Wails' own V13/V14
+// reset leaves a stamp only V67 may use (2026-12-03, first unexplained teleport bans).
 // Runs the shipped blocks in a real Lua VM. Static/fengari only: nothing here is a live client result.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -39,6 +41,14 @@ const variantSite = between(
   "        else\n            state.safeCoords = coords\n        end\n",
   "V13/V14 call site",
 );
+// V67 (legacyMain): a jump to an announced target, a server hint or Wails' own V13/V14 reset is no teleport.
+const teleportSite = between(
+  client,
+  "                            local announced = Trusted.installedMovementRebase(",
+  "                            teleportContinuityState('write', state, {\n",
+  "V67 call site",
+).replace(/                            teleportContinuityState\('write', state, \{\n$/, "");
+assert.match(client, /privatePinnedNative\('SetEntityCoords'\)\(ped, state\.safeCoords\.x, state\.safeCoords\.y, state\.safeCoords\.z, false, false, false, false\)\n\s*Trusted\.noteOwnMovementReset\(state\.safeCoords, now, ped\)\n/);
 const constants = extract(client, "    Trusted.INSTALLED_MOVEMENT_REBASE_MS = 5000", "Trusted.INSTALLED_MOVEMENT_RADIUS = 12.0", "constants");
 const strike = between(client, "    local function legacyNcStrike(name, threshold, windowMs, reason)", "\n    end\n", "strike");
 const reset = between(client, "    local function resetLegacyNc()", "\n    end\n", "reset");
@@ -121,6 +131,16 @@ ${parts.strike}
 ${parts.reset}
 ${parts.movement}
 ${parts.check}
+local reports = {}
+local function report(name, reason) reports[#reports + 1] = reason end
+local function teleportSample(ped, fromPos, toPos, at)
+    local teleportState = { valid = fromPos ~= nil, x = fromPos and fromPos.x, y = fromPos and fromPos.y,
+        z = fromPos and fromPos.z, at = at - 1500, speed = 0.0 }
+    local previousFinite = fromPos ~= nil
+    local coords, currentCoords, movementNow = toPos, { x = toPos.x, y = toPos.y, z = toPos.z }, at
+    local movementSpeed, inVehicle = 0.0, false
+${parts.teleportSite}
+end
 
 local function fresh()
     world = { clock = 100000, pos = vec(0, 0, 30), speed = 1.2, height = 1.0, resets = {} }
@@ -295,6 +315,53 @@ world.authoritative = true
 v1315(vec(900, 0, 60), 30, true) v1315(vec(900, 0, 60), 30, true)
 check('a forged hint does not settle its destination', #world.resets, 2)
 
+-- V67: Wails' own V13/V14 reset, script teleports and server hints are no teleport report
+local V67 = 'Player tried to teleport (V67)'
+v1315Fresh()
+v1315(up, 30, true)
+check('the reset leaves a stamp for the teleport lane only', Trusted.installedMovementRebase(vec(1, 0, 30), world.clock, 1, 'legacy'), false)
+check('V13/V14 never settle on their own reset', Trusted.installedMovementRebase(vec(1, 0, 30), world.clock, 1, 'variants'), false)
+reports = {}
+teleportSample(1, up, vec(1, 0, 30), world.clock + 1000)
+check('the jump back from an own reset is no V67', #reports, 0)
+teleportSample(1, up, vec(1, 0, 30), world.clock + 1100)
+check('an own reset excuses one jump only', reports[1], V67)
+v1315Fresh()
+v1315(up, 30, true)
+reports = {}
+teleportSample(1, up, vec(200, 0, 30), world.clock + 1000)
+check('landing somewhere else after a reset is still V67', reports[1], V67)
+v1315Fresh()
+v1315(up, 30, true)
+reports = {}
+teleportSample(2, up, vec(1, 0, 30), world.clock + 1000)
+check('a new ped cannot use the reset of the old one', reports[1], V67)
+
+fresh() reports = {}
+teleportSample(1, vec(0, 0, 30), vec(300, 0, 31), world.clock)
+check('an unannounced jump is V67', reports[1], V67)
+fresh() reports = {}
+Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock, 1)
+teleportSample(1, vec(0, 0, 30), vec(305, 4, 31), world.clock + 200)
+check('a script teleport to its announced target is no V67', #reports, 0)
+fresh() reports = {}
+Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock, 1)
+teleportSample(1, vec(0, 0, 30), vec(300, 300, 31), world.clock + 200)
+check('landing far from the announced target is V67', reports[1], V67)
+fresh() reports = {}
+Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock - 5600, 1)
+teleportSample(1, vec(0, 0, 30), vec(300, 0, 31), world.clock)
+check('a stale announcement is V67', reports[1], V67)
+fresh() reports = {}
+Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock, 1, true)
+teleportSample(1, vec(300, 0, 31), vec(300, 0, 31), world.clock + 200)
+teleportSample(1, vec(0, 0, 30), vec(300, 0, 31), world.clock + 1700)
+check('a server hint waits for the jump and then excuses it', #reports, 0)
+fresh() reports = {}
+Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock, 1)
+teleportSample(1, vec(0, 0, 30), vec(300, 0, 31), world.clock + 200)
+check('the legacy lane keeps its own copy of the announcement', Trusted.installedMovementRebase(vec(300, 0, 31), world.clock + 300, 1, 'legacy'), true)
+
 return cases
 `;
 }
@@ -309,7 +376,7 @@ function run(parts) {
   return lua.lua_tonumber(L, -1);
 }
 
-const parts = { constants, stampFns, rebaseHandler, variantSettle, variantSite, strike, reset, movement, check };
+const parts = { constants, stampFns, rebaseHandler, variantSettle, variantSite, strike, reset, movement, check, teleportSite };
 const cases = run(parts);
 
 const mutations = [
@@ -321,7 +388,10 @@ const mutations = [
   ["no radius", "stampFns", (s) => s.replace("dx * dx + dy * dy <= radiusSquared", "true")],
   ["no age limit", "stampFns", (s) => s.replace("> Trusted.INSTALLED_MOVEMENT_REBASE_MS", "> 1e12")],
   ["stamp reused", "stampFns", (s) => s.replace("stamp[lane] = true", "")],
-  ["same position accepted", "stampFns", (s) => s.replace("(not stamp.server or (previous and #(coords - previous) > 5.0))", "true")],
+  ["same position accepted", "stampFns", (s) => s.replace("(not stamp.server or (previous and jx * jx + jy * jy + jz * jz > 25.0))", "true")],
+  ["V67 ignores announcements", "teleportSite", (s) => s.replace("previousFinite and not announced then", "previousFinite then")],
+  ["the own reset is open to every lane", "stampFns", (s) => s.replace("        stamp.legacy = true\n        stamp.variants = true\n", "")],
+  ["the reset leaves no stamp", "variantSite", (s) => s.replace("Trusted.noteOwnMovementReset(state.safeCoords, now, ped)", "")],
   ["forged server origin", "rebaseHandler", (s) => s.replace("not isAuthoritativeServerEvent('movement-rebase') or ", "")],
   ["replayed server event accepted", "rebaseHandler", (s) => s.replace("sequence <= (trustedSessionState.movementRebaseSequence or 0) or ", "")],
   ["unbounded V13/V14 settle", "variantSettle", (s) => s.replace(">= 3000", ">= 30000")],

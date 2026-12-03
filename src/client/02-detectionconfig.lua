@@ -2447,6 +2447,13 @@ if Trusted.registerInstalledActionExport then
         stamps[#stamps + 1] = { at = now, x = detail.x, y = detail.y, ped = ped, server = server }
         trustedSessionState.installedMovement = stamps
     end
+    function Trusted.noteOwnMovementReset(coords, now, ped)
+        Trusted.noteInstalledMovement(coords, now, ped, false)
+        local stamps = trustedSessionState.installedMovement
+        local stamp = stamps[#stamps]
+        stamp.legacy = true
+        stamp.variants = true
+    end
     function Trusted.installedMovementRebase(coords, now, ped, lane, previous)
         local stamps = trustedSessionState.installedMovement
         if stamps == nil or coords == nil then return false end
@@ -2457,8 +2464,11 @@ if Trusted.registerInstalledActionExport then
                 Trusted.table.remove(stamps, index)
             elseif not stamp[lane] and stamp.ped == ped then
                 local dx, dy = coords.x - stamp.x, coords.y - stamp.y
+                local jx = previous and coords.x - previous.x or 0
+                local jy = previous and coords.y - previous.y or 0
+                local jz = previous and coords.z - previous.z or 0
                 if dx * dx + dy * dy <= radiusSquared
-                    and (not stamp.server or (previous and #(coords - previous) > 5.0))
+                    and (not stamp.server or (previous and jx * jx + jy * jy + jz * jz > 25.0))
                 then
                     stamp[lane] = true
                     return true

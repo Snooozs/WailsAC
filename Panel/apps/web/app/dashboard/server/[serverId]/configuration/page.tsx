@@ -1295,7 +1295,7 @@ export default function ConfigurationPage() {
                   <PopoverTitle>{detectionLabel(item)} settings</PopoverTitle>
                   {item === "Teleport" ? <>
                   <PopoverDescription>
-                    Number of confirmed detections before a ban. Requires Wails 0.2.47 or newer.
+                    Number of confirmed detections before a ban. Only used by older Wails versions, newer versions ban on the first detection.
                   </PopoverDescription>
                   <Label htmlFor="teleport-detection-threshold">Detections before ban</Label>
                   <Select

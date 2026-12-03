@@ -924,6 +924,7 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.txAdminStates[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
     WailsSessionSecurityPrivate.victimHistory[src] = nil
+    WailsSessionSecurityPrivate.returnHomeUses[src] = nil
     WailsSessionSecurityPrivate.cheatIncidents[src] = nil
     for attacker, victims in pairs(WailsSessionSecurityPrivate.deadPlayersByAttacker) do
         if type(victims) == 'table' then
@@ -1056,6 +1057,51 @@ function WailsSessionSecurityPrivate.victimSampleNearest(history, at)
         if distance < gap then best, gap = sample, distance end
     end
     return best, gap
+end
+
+WailsSessionSecurityPrivate.returnHome = {
+    lookbackMs = 15000, minAgeMs = 250, radius = 6.0, height = 6.0, landedSpeed = 3.0, budget = 2, windowMs = 30000,
+}
+WailsSessionSecurityPrivate.returnHomeUses = {}
+
+function WailsSessionSecurityPrivate.consumeReturnHome(src, now)
+    local cfg = WailsSessionSecurityPrivate.returnHome
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    local uses = WailsSessionSecurityPrivate.returnHomeUses[src]
+    if type(uses) ~= 'table' or uses.epoch ~= epoch
+        or WailsSessionSecurityPrivate.timerElapsed(now, uses.since) >= cfg.windowMs
+    then
+        uses = { epoch = epoch, since = now, count = 0 }
+        WailsSessionSecurityPrivate.returnHomeUses[src] = uses
+    end
+    if uses.count >= cfg.budget then return false end
+    uses.count = uses.count + 1
+    return true
+end
+
+function WailsSessionSecurityPrivate.returnedToRecentPosition(src, ped, position, before) LPH_ATTRIBUTES(PRESET(FAST))
+    local history = WailsSessionSecurityPrivate.victimHistory[src]
+    if type(history) ~= 'table' or history.epoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]
+        or type(position) ~= 'table' and type(position) ~= 'vector3' or type(before) ~= 'number'
+    then
+        return false
+    end
+    local cfg = WailsSessionSecurityPrivate.returnHome
+    local radiusSquared = cfg.radius * cfg.radius
+    for index = history.last, history.first, -1 do
+        local sample = history.samples[index]
+        local age = WailsSessionSecurityPrivate.timerDelta(before, sample.at)
+        if age > cfg.lookbackMs then break end
+        if age >= cfg.minAgeMs and sample.ped == ped and sample.onFoot == true and sample.attached ~= true
+            and type(sample.health) == 'number' and sample.health > 0
+        then
+            local dx, dy = position.x - sample.pos.x, position.y - sample.pos.y
+            if dx * dx + dy * dy <= radiusSquared and math.abs(position.z - sample.pos.z) <= cfg.height then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, victim, at, cancelledDamage)
