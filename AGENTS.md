@@ -2236,12 +2236,12 @@ deployed/getestet.
   kosmetische `session_gate`-Phase `hidden`; Admission, Schutz und echte Logs bleiben unverändert.
   Dieser Runtime-Schlüssel und `FreeCamWhitelist` werden erst ab authentifizierter Resource-Version
   `0.2.49` übertragen. Ältere Verbindungen bekommen die neuen Schlüssel nicht.
-- `Teleport` hat neben dem Info-Symbol einen Stift für `TeleportDetectionThreshold`:
-  1–5 serverbestätigte Treffer bis zum Ban, Standard 2 im bestehenden 8-Sekunden-Fenster.
-  Der Wert wird mit den übrigen Einstellungen gespeichert und ab Resource `0.2.47` über den
-  authentifizierten Policy-Snapshot angewandt. Ingress lässt ihn für ältere Verbindungen auf
-  allen Snapshot-Pfaden weg; deren bisheriger Schwellwert bleibt erhalten. Die Distanzprüfung,
-  Aktionsfreigaben, Bypässe und Schwellwerte anderer Detections sind davon unberührt.
+- `Teleport` hat neben dem Info-Symbol einen Stift für `TeleportDetectionThreshold` (1–5, Standard 2).
+  **Seit 2026-12-03 wertet die Resource ihn nicht mehr aus** (Owner-Entscheidung nach Regel Nr. 2 mit
+  Doppelbestätigung, flottenweit hart im Code; nur Lua-VM, nie auf einem FXServer gelaufen, nicht ausgerollt):
+  der erste unerklärte Sprung bannt, siehe die OneSync-Teleport-Lane. Panel, Ingress und `validateRuntimeSettings`
+  nehmen den Schlüssel weiter an, weil ältere Resources ihn lesen und ein Entfernen den Snapshot bräche. Der
+  Stift im Panel ist für Resources ab diesem Release wirkungslos; sein Text ist noch nicht angepasst.
 - `AntiLuaMenu` und `AntiVehicleModifications` haben ebenfalls einen Stift. Ihre Optionen laufen
   im bestehenden `LegacyDetectionPolicy`-Snapshot erst ab Resource `0.2.48`; ältere Versionen
   erhalten beide Schlüssel nicht. `LuaMenuWhitelist` enthält maximal 512 exakte Textur-Namen
@@ -3345,13 +3345,18 @@ deployed/getestet.
   eine Fallgeschwindigkeit beobachtet wird **oder** der Abstieg vertikal dominiert (`|dz|` ≥
   horizontale Distanz), weil `GetEntitySpeed` beim Sturz hinter `GetEntityCoords` herhinken kann
   (`9991662`, `530747c`). Restlücke: ein Warp steiler als ~45° abwärts bleibt ausgenommen.
-  **Langzeitserie (2026-10-08, Owner-Freigabe nach Regel Nr. 2, nie live gelaufen):** wer zwischen zwei
-  unerklärten Sprüngen länger als 8 s wartet, erreichte die Kurzserie (2 in 8 s) nie. Beide Teleport-Stellen
-  (zu Fuß und Statuswechsel mit Fahrzeug) füttern deshalb zusätzlich den Schlüssel `teleport-long`: vier
-  unerklärte Sprünge innerhalb von 120 s (ab dem ersten, wie jede Serie hier), nie weniger als
-  `TeleportDetectionThreshold + 1`. Ein erklärter Sprung (Grant, Client-Witness) füttert keine der beiden
-  Serien, ein Movement-Grant löscht beide. Fehlbanrisiko: Server mit vielen unerklärten Sprüngen (nicht
-  instrumentierte Teleport-Scripts) können neu betroffen sein, die Zahl 4 ist nicht gemessen.
+  **Erster unerklärter Sprung = Ban (2026-12-03, Owner-Entscheidung nach Regel Nr. 2 mit Doppelbestätigung,
+  ausdrücklich flottenweit; nur Lua-VM, nie auf einem FXServer gelaufen, nicht ausgerollt).** Beide Stellen (zu
+  Fuß V198, Statuswechsel mit Fahrzeug V196) bannen ohne Serie, sobald weder ein Server-`movement`-Grant
+  (inklusive txAdmin-Brücke) noch ein passender Client-Movement-Witness den Sprung erklärt. Die Kurzserie
+  (2 in 8 s) und die Langzeitserie `teleport-long` (V197, V199, beide verbrannt) existieren nicht mehr. Der Owner
+  wurde vorher auf die Folgen hingewiesen: jeder Teleport einer Resource ohne Witness (C#, `IgnoredScripts`,
+  nicht instrumentierte oder escrowte Scripts ohne Hook, Respawn, Aufzug, Interior) und jeder einzelne
+  schlechte OneSync-Sample bannt sofort; Teleport war mit 24 von 25 aufgehobenen Bans schon vorher die
+  häufigste Fehlban-Art. **Nebenwirkung:** der V13/V14-Rücksetzer (Wails' eigenes `SetEntityCoords`) ist für den
+  Server ein unerklärter Sprung; liegt `safeCoords` weiter als die Hülle (mindestens 50 m), bannt er jetzt beim
+  ersten Mal. Ein Server-Witness für Wails' eigene Resets wäre eine eigene Freigabe. Test:
+  `test-teleport-settings.mjs`, Warp-/Hop-Vektoren in `test-server-lanes.mjs`.
   **SpeedHack-Lane:** bei beobachtetem oder unklarem Sinkflug (`fallVelocityObserved`/
   `descentVelocityInconclusive`, dieselben wie im NoClip-Zweig) steigt die Skalar-Grenze von 15 auf
   60 m/s — exakt das `maxSpeed` des Client-Detektors für `Falling`/`Parachute`; `IsPedFalling`/
@@ -3580,14 +3585,14 @@ deployed/getestet.
   ON_FOOT → IN_VEHICLE nie. Jetzt gilt für diesen Übergang eine eigene Hülle: `max(10 m, max(Ped-, Fahrzeuggeschwindigkeit) × Zeit + 10 m)`; Ped-Speed, damit Hinsprinten (~7 m/s) nicht zählt.
   **Fahrzeug-Teleport (IN_VEHICLE → IN_VEHICLE, IN_VEHICLE ↔ ON_FOOT):** vorher ungeprüft („mit Auto zum
   Wegpunkt"). Hülle `max(50 m, schnellste Ped-/Fahrzeuggeschwindigkeit beider Samples × Zeit × 1,5 + 25 m)`,
-  derselbe Grant-/Witness-/Strike-Pfad wie zu Fuß (`TeleportDetectionThreshold`, 8 s); ein angehängtes
-  Fahrzeug (Cargobob, Abschlepper) wird nie beurteilt. Der Teleport-Strike überlebt Statuswechsel jetzt
-  (Zwei-Hop über Einsteigen), Speed/NoClip-Serien werden weiter zurückgesetzt. `shared.lua` meldet
+  derselbe Grant-/Witness-Pfad wie zu Fuß (seit 2026-12-03 bannt der erste unerklärte Sprung, V196); ein
+  angehängtes Fahrzeug (Cargobob, Abschlepper) wird nie beurteilt. Speed/NoClip-Serien werden bei jedem
+  Statuswechsel zurückgesetzt. `shared.lua` meldet
   `SetEntityCoords(NoOffset)` auf das eigene Fahrzeug (Client) bzw. dessen Fahrer (Server) als `movement`,
   damit Garagen-/Interior-Teleports mit Auto entschuldigt sind.
   Ist das Fahrzeug von einem anderen verbundenen Spieler erzeugt (`NetworkGetFirstEntityOwner`) oder sitzt
   einer darin → sofort Ban unter `Teleport`. Nur ein serverseitiger `movement`-Grant entschuldigt das,
-  bewusst **nicht** der Client-Movement-Witness. Warp ins eigene oder unbesessene Fahrzeug läuft über die Fahrzeug-Teleport-Hülle oben (Strike statt Sofort-Ban).
+  bewusst **nicht** der Client-Movement-Witness. Warp ins eigene oder unbesessene Fahrzeug läuft über die Fahrzeug-Teleport-Hülle oben (V196, seit 2026-12-03 ebenfalls beim ersten Mal).
   **Drei Ausnahmen vom Sofort-Ban V195 (2026-11-12, von Claude; Owner-Freigabe nach Regel Nr. 2 mit
   Doppelbestätigung, ausdrücklich nur V195; nur Lua-VM, nie auf einem FXServer gelaufen, nicht ausgerollt).**
   Anlass: Kick-only-Meldungen `Teleport (V195)` beim Rausziehen eines Fahrers und beim Einsteigen in ein
@@ -3595,7 +3600,7 @@ deployed/getestet.
   Animation weiterfährt und danach langsamer ist, liegt darüber. Die Ursache am Livefall ist nicht aus einem
   Log belegt. (1) **Ambient-Verkehr gehört niemandem:** `foreignVehicleVictim(vehicle, src, ped, true)` wertet
   den Ersteller nur, wenn `GetEntityPopulationType` nicht 1 bis 5 liest (unlesbar = Ersteller zählt); ein
-  anderer Spieler im Auto zählt immer. Solche Warps laufen über die Strike-Hülle (V196/V197). (2)
+  anderer Spieler im Auto zählt immer. Solche Warps laufen über die Hülle (V196). (2)
   **Zugestiegen statt gewarpt:** `victimHistory` merkt sich pro Sample das Fahrzeug (`vehicle`).
   `serverLaneState.boardedNearVehicle` nimmt das jüngste Zu-Fuß-Sample des Spielers (höchstens
   `boardLookbackMs` 5 s alt), dazu ältere nur, solange seine Position dabei nicht mehr als
@@ -5094,8 +5099,7 @@ deployed/getestet.
   ohne Ban. Flag 3 bannt: als V13, wenn die Probe mehr als 10 m von `safeCoords` entfernt ist, sonst als
   V14. Vorher bannte V13 bereits auf der ersten solchen Probe. **Offen:** der Reset ist eine
   unangekündigte Positionsänderung. Liegt sie über der Teleport-Hülle der OneSync-Lane (mindestens
-  50 m), zählt der Server sie als Teleport-Strike; zwei Strikes in 8 s bannen. Ein Spieler, dessen
-  Teleport bereits unbezeugt war, kann so durch den Reset gebannt werden. Lösung (Server-Witness für
+  50 m), bannt der Server seit 2026-12-03 beim ersten Mal (vorher: zwei Strikes in 8 s). Lösung (Server-Witness für
   Wails-eigene Resets) braucht eine eigene Freigabe, weil sie die Teleport-Lane berührt.
 - **Script-Teleports und NoClip.** `ObserveInstalledAction` merkt sich das Ziel integrierter Movement-Natives lokal.
   Server-Natives und erlaubte txAdmin-Aktionen mit Ziel senden zusätzlich `wails:movement-rebase` an das betroffene

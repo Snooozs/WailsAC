@@ -12,7 +12,7 @@ dahintersteckt steht nur hier. Eine Handlung steht als Verb (`Player tried to sp
 - Eine neue Nummer und ihre Zeile hier kommen im selben Commit.
 - Eine entfernte Nummer wandert in die Zeile „Retired“.
 
-Retired: V3, V6, V10, V12, V16, V237
+Retired: V3, V6, V10, V12, V16, V197, V199, V237
 
 ## NoClip
 
@@ -221,10 +221,8 @@ hinter dem Code steht ein Name, den der Server oder ein Kunde braucht (Resource,
 | V193 | AntiPedModelChange: Client reported networked ped … while the server replicates ped … |
 | V194 | AntiPedModelChange: Client reported ped model … while the server replicates … on the same ped |
 | V195 | Teleport: Warped …m into a vehicle of player … |
-| V196 | Teleport: Server confirmed repeated …m … -> … displacement |
-| V197 | Teleport: Server confirmed … unexplained … -> … displacements within 120s (last …m) |
-| V198 | Teleport: Server confirmed repeated …m on-foot displacement |
-| V199 | Teleport: Server confirmed … unexplained …m on-foot displacements within 120s |
+| V196 | Teleport: Server saw an unexplained …m … -> … displacement (first one bans) |
+| V198 | Teleport: Server saw an unexplained …m on-foot displacement (first one bans) |
 | V200 | SpeedHack: Server confirmed sustained on-foot speed …m/s |
 | V201 | NoClip: Server confirmed movement/replication mismatch …m/s |
 | V202 | AntiReplicatedFastRun: Server confirmed on-foot rate …m/s on … consecutive samples |

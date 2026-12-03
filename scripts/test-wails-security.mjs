@@ -10242,26 +10242,26 @@ assert.doesNotMatch(
   /local previous = trustedMovement\[src\][\s\S]*local granted = WailsSessionSecurityPrivate\.hasActionGrant/,
   "a movement grant must not be consumed before a concrete OneSync candidate exists",
 );
-assert.match(serverMovementMirror, /elseif teleportCandidate then[\s\S]*Wails\.RuntimeSettings\.TeleportDetectionThreshold or 2[\s\S]*'teleport', threshold, 8000/);
-assert.doesNotMatch(
-  serverMovementMirror,
-  /serverMovementStrikes\[src\]\.teleport = nil/,
-  "clean samples must not erase the first Teleport strike before its 8s window expires",
-);
+// Owner 2026-12-03 (rule 2): the first unexplained jump bans; there is no Teleport strike series any more.
+assert.match(serverMovementMirror, /elseif teleportCandidate then\s*if not WailsSessionSecurityPrivate\.consumeClientMovementWitness\(src, current\.position\) then\s*ban\(src, 'Teleport', 'Player tried to teleport \(V198\)'\)/);
+assert.doesNotMatch(serverMovementMirror, /'teleport(?:-long)?', threshold|TeleportDetectionThreshold or 2/);
 // The bounded client movement witness may suppress one Teleport adjudication, and nothing else.
 assert.match(
   serverMovementMirror,
-  /if not WailsSessionSecurityPrivate\.consumeClientMovementWitness\(src, current\.position\) then\s*local threshold = Wails\.RuntimeSettings\.TeleportDetectionThreshold or 2\s*local confirmed = strikeState\(serverMovementStrikes, src, 'teleport', threshold, 8000\)/,
-  "the client movement witness may only gate the Teleport strike, never the ban call directly",
+  /if not WailsSessionSecurityPrivate\.consumeClientMovementWitness\(src, current\.position\) then\s*ban\(src, 'Teleport', 'Player tried to teleport \(V198\)'\)\s*end/,
+  "the client movement witness gates only the Teleport ban",
 );
 // Two Teleport lanes (on foot, and with/out of a vehicle) may spend it; every use must feed the
 // Teleport strike right after it, never a SpeedHack/NoClip verdict.
 const movementWitnessLanes = [...serverMovementMirror.matchAll(/consumeClientMovementWitness/g)];
 assert.ok(movementWitnessLanes.length >= 1);
 for (const use of movementWitnessLanes) {
-  assert.match(
-    serverMovementMirror.slice(use.index, use.index + 400),
-    /Wails\.RuntimeSettings\.TeleportDetectionThreshold or 2\s*local confirmed(?:, count)? = strikeState\(serverMovementStrikes, src, 'teleport', threshold, 8000\)/,
+  const following = serverMovementMirror.slice(use.index, use.index + 700);
+  const teleportBan = following.search(/ban\(src, 'Teleport', 'Player tried to teleport \(V19[68]\)'\)/);
+  assert.ok(teleportBan > 0, "every witness use is followed by the Teleport ban");
+  assert.doesNotMatch(
+    following.slice(0, teleportBan),
+    /ban\(/,
     "SpeedHack and NoClip must keep the server-issued grant as their only movement authority",
   );
 }

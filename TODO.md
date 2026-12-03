@@ -1,5 +1,15 @@
 # TODO
 
+- [ ] **Livetest Teleport: erster unerklärter Sprung bannt (Stand 2026-12-03, nur Lua-VM, nicht ausgerollt).**
+      Testbox, `Teleport` an, Bans an, DevMode an, mit einem zweiten Account: (1) Respawn im Krankenhaus,
+      Charakterauswahl, Aufzug/Interior, Garage, Impound, jeweils mit den Scripts des Servers: kein `Teleport
+      (V196/V198)`; kommt einer, steht im Dev-Log `movement witness refused: …` mit dem Grund. (2) Ein C#- oder in
+      `IgnoredScripts` stehendes Teleport-Script bannt jetzt beim ersten Mal: das ist gewollt, Owner vorher
+      informieren. (3) V13/V14-Rücksetzer (Hochflug beim Gehen) darf keinen Teleport-Ban nach sich ziehen; tut er es,
+      braucht der Rücksetzer einen Server-Witness. (4) Lag-Test (Paketverlust, kurzer Freeze): kein Ban. (5) Gegentest:
+      Menü-Teleport bannt beim ersten Sprung. (6) Danach den wirkungslosen Teleport-Stift im Panel entfernen oder
+      umbeschriften (erst Resource, dann Panel).
+
 - [ ] **Livetest Script-Teleport-Rebase und V181-Holder (Stand 2026-12-03, nur Lua-VM).** Testbox, `NoClip`,
       `AntiTeleportInVehicle` und `AntiReplicatedPlayerFlags` an, DevMode an: (1) ein integriertes Client- und ein
       Server-Script setzen den Spieler zweimal im Abstand von 4 bis 9 s per `SetEntityCoords(NoOffset)` 300 m weit

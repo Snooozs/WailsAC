@@ -1545,7 +1545,7 @@ warp(300)
 check('warp into a vehicle another player sits in bans', #bans, 1)
 warpWorld({ owner = 1, firstOwner = 1 })
 warp(300)
-check('warp into an own vehicle never bans', #bans, 0)
+check('an unexplained warp into an own vehicle bans at once, but not as V195', bans[1] and bans[1].reason, 'Player tried to teleport (V196)')
 warpWorld({ firstOwner = 2, owner = 1 })
 warp(10)
 check('entering a nearby foreign vehicle never bans', #bans, 0)
@@ -1568,9 +1568,7 @@ check('Teleport off never judges the warp', #bans, 0)
 -- ---- V195: ambient traffic is nobody's vehicle, and boarding a moving car is not a warp ----
 warpWorld({ firstOwner = 2, owner = 1, popType = 5 })
 warp(300)
-check('a warp into ambient traffic another client spawned is a strike, not an instant ban', #bans, 0)
-warp(300)
-check('the second one bans on the strike path', bans[1] and bans[1].reason, 'Player tried to teleport (V196)')
+check('a warp into ambient traffic another client spawned bans as an unexplained jump, not as V195', bans[1] and bans[1].reason, 'Player tried to teleport (V196)')
 warpWorld({ firstOwner = 2, owner = 1, popType = 5, driver = 102 })
 warp(300)
 check('ambient traffic with another player inside still belongs to that player', bans[1] and bans[1].reason, 'Player tried to teleport (V195)')
@@ -1662,17 +1660,17 @@ boardWorld()
 ride(300, 0, false) clock = clock + 4000
 ride(700, 700, true)
 judgeBoarding(0, 700, 4000)
-check('a stalled sample is never an instant ban', #bans, 0)
+check('a stalled sample is never V195, the envelope judges the jump', bans[1] and bans[1].reason, 'Player tried to teleport (V196)')
 
 boardWorld()
 ride(300, 0, false) clock = clock + 1000
 ride(320, 320, true)
 WailsSessionSecurityPrivate.victimHistory[1] = { first = 1, last = 1 }
 judgeBoarding(0, 320)
-check('an unreadable history is never an instant ban', #bans, 0)
+check('an unreadable history is never V195, the envelope judges the jump', bans[1] and bans[1].reason, 'Player tried to teleport (V196)')
 WailsSessionSecurityPrivate.victimHistory = {}
 
--- ---- Teleport with or out of a vehicle (strike path, threshold 2) ----
+-- ---- Teleport with or out of a vehicle (first unexplained jump bans, owner 2026-12-03) ----
 local function hop(fromX, toX, fromStatus, toStatus, speed)
     local before = warpState(fromX, clock - 1000, fromStatus)
     local after = warpState(toX, clock, toStatus)
@@ -1681,21 +1679,20 @@ local function hop(fromX, toX, fromStatus, toStatus, speed)
 end
 warpWorld({ owner = 1, firstOwner = 1 })
 hop(0, 800, 'IN_VEHICLE', 'IN_VEHICLE')
-check('one car teleport is a strike, not a ban', #bans, 0)
-hop(800, 1600, 'IN_VEHICLE', 'IN_VEHICLE')
-check('two car teleports ban', bans[1] and bans[1].detection, 'Teleport')
+check('the first unexplained car teleport bans', bans[1] and bans[1].reason, 'Player tried to teleport (V196)')
 warpWorld({ owner = 1, firstOwner = 1 })
 for _ = 1, 4 do hop(0, 70, 'IN_VEHICLE', 'IN_VEHICLE', 60.0) end
 check('a fast car is never a teleport', #bans, 0)
 warpWorld({ owner = 1, firstOwner = 1 })
 entities[101].vehicle = nil
 hop(0, 500, 'IN_VEHICLE', 'ON_FOOT')
-hop(500, 1000, 'IN_VEHICLE', 'ON_FOOT')
-check('teleporting out of a car twice bans', #bans, 1)
+check('teleporting out of a car once bans', #bans, 1)
 warpWorld({ owner = 1, firstOwner = 1 })
 hop(0, 60, 'ON_FOOT', 'IN_VEHICLE')
-hop(0, 60, 'ON_FOOT', 'IN_VEHICLE')
-check('a far warp into an own car twice bans', #bans, 1)
+check('a far warp into an own car once bans', #bans, 1)
+warpWorld({ owner = 1, firstOwner = 1 })
+hop(0, 40, 'ON_FOOT', 'IN_VEHICLE')
+check('a warp inside the 50m floor is never judged', #bans, 0)
 warpWorld({ owner = 1, firstOwner = 1, attachedTo = 777 })
 for _ = 1, 4 do hop(0, 800, 'IN_VEHICLE', 'IN_VEHICLE') end
 check('a carried (attached) vehicle is never judged', #bans, 0)

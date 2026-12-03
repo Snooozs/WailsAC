@@ -2449,19 +2449,10 @@
                                         if attachedOk and attachedTo == 0
                                             and not WailsSessionSecurityPrivate.consumeClientMovementWitness(src, current.position)
                                         then
-                                            local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
-                                            local confirmed, count = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
-                                            local longConfirmed, longCount = strikeState(
-                                                serverMovementStrikes, src, 'teleport-long', math.max(4, threshold + 1), 120000
-                                            )
-                                            logPlayerDev(src, ('%s -> %s jump of %.0fm at %.0fm/s %d/%d'):format(
-                                                previous.status, current.status, jump, speed, count, threshold
+                                            logPlayerDev(src, ('%s -> %s unexplained jump of %.0fm at %.0fm/s'):format(
+                                                previous.status, current.status, jump, speed
                                             ))
-                                            if confirmed then
-                                                ban(src, 'Teleport', 'Player tried to teleport (V196)')
-                                            elseif longConfirmed then
-                                                ban(src, 'Teleport', 'Player tried to teleport (V197)')
-                                            end
+                                            ban(src, 'Teleport', 'Player tried to teleport (V196)')
                                         end
                                     end
                                 end
@@ -2470,8 +2461,7 @@
                                         and current.vehicleStateKnown == true and now or nil
                                 end
                                 trustedMovement[src] = current
-                                local teleportStrike = serverMovementStrikes[src] and serverMovementStrikes[src].teleport
-                                serverMovementStrikes[src] = teleportStrike and { teleport = teleportStrike } or nil
+                                serverMovementStrikes[src] = nil
                             else
                                 if current.vehicleStateKnown == true
                                     and previous.vehicleStateKnown == true
@@ -2571,16 +2561,7 @@
                                     serverMovementStrikes[src] = nil
                                 elseif teleportCandidate then
                                     if not WailsSessionSecurityPrivate.consumeClientMovementWitness(src, current.position) then
-                                        local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
-                                        local confirmed = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
-                                        local longConfirmed, longCount = strikeState(
-                                            serverMovementStrikes, src, 'teleport-long', math.max(4, threshold + 1), 120000
-                                        )
-                                        if confirmed then
-                                            ban(src, 'Teleport', 'Player tried to teleport (V198)')
-                                        elseif longConfirmed then
-                                            ban(src, 'Teleport', 'Player tried to teleport (V199)')
-                                        end
+                                        ban(src, 'Teleport', 'Player tried to teleport (V198)')
                                     end
                                 end
                                 if not granted and speedCandidate then

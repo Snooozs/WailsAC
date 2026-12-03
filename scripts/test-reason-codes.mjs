@@ -18,7 +18,7 @@ for (const [name, source] of [["client.lua", client], ["server.lua", server]]) {
     assert.ok(code > 0, `${name}: reason code must be positive`);
   }
 }
-assert.ok(used.size >= 290, "every detection reason carries a code");
+assert.ok(used.size >= 289, "every detection reason carries a code");
 for (const [code, count] of used) {
   assert.equal(count, 1, `V${code} appears ${count} times in the sources; every code names exactly one check`);
 }
