@@ -38,6 +38,27 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.actionGrantUpdate, function(
     end
 end)
 
+internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.movementRebase)
+internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.movementRebase, function(token, sequence, pedNetId, x, y, z)
+    if not isAuthoritativeServerEvent('movement-rebase') or not sessionToken or token ~= sessionToken then return end
+    if Trusted.type(sequence) ~= 'number' or sequence ~= Trusted.math.floor(sequence)
+        or sequence <= (trustedSessionState.movementRebaseSequence or 0) or sequence > 1000000000000
+        or Trusted.type(pedNetId) ~= 'number' or pedNetId ~= Trusted.math.floor(pedNetId)
+        or pedNetId < 1 or pedNetId > 65535
+        or Trusted.type(x) ~= 'number' or not (Trusted.math.abs(x) <= 50000)
+        or Trusted.type(y) ~= 'number' or not (Trusted.math.abs(y) <= 50000)
+        or Trusted.type(z) ~= 'number' or not (Trusted.math.abs(z) <= 50000)
+    then
+        return
+    end
+    trustedSessionState.movementRebaseSequence = sequence
+    local ped = protectedDynamicFunctions.PlayerPedId()
+    if ped == 0 then return end
+    local netOk, currentNetId = Trusted.pcall(protectedDynamicFunctions.NetworkGetNetworkIdFromEntity, ped)
+    if not netOk or currentNetId ~= pedNetId then return end
+    Trusted.noteInstalledMovement({ x = x, y = y }, privatePinnedNative('GetGameTimer')(), ped, true)
+end)
+
 internalRegisterNetEvent('wails:init')
 internalAddEventHandler('wails:init', function(
     token,
@@ -152,6 +173,8 @@ internalAddEventHandler('wails:init', function(
     if tokenChanged then
         trustedSessionState.actionGrants = {}
         trustedSessionState.actionGrantRevision = 0
+        trustedSessionState.movementRebaseSequence = 0
+        trustedSessionState.installedMovement = nil
         trustedSessionState.installedActionBuckets = {}
         trustedSessionState.installedSchedulerTamperBuckets = {}
         trustedSessionState.installedNetworkObservationTimes = {}

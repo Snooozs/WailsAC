@@ -10271,7 +10271,7 @@ assert.doesNotMatch(
 );
 const clientMovementWitnessRecorder = blockBetween(
   server,
-  "function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource, detail)",
+  "function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource, detail, nativeName)",
   "function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)",
 );
 assert.match(clientMovementWitnessRecorder, /if epoch == nil then return false end/);
@@ -10280,7 +10280,7 @@ assert.match(clientMovementWitnessRecorder, /clientMovementWitnessWindowMs/);
 assert.doesNotMatch(
   clientMovementWitnessRecorder,
   /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(|pushActionGrant\(|clientReportActionWindows/,
-  "a client observation must never widen anything beyond the single Teleport suppression credit",
+  "a client movement observation must remain bounded evidence without minting grants",
 );
 assert.match(clientMovementWitnessRecorder, /function WailsSessionSecurityPrivate\.consumeClientMovementWitness\(target, position\)/);
 assert.match(
@@ -12587,6 +12587,7 @@ assert.deepEqual(staticServerToClientEvents, [
   "wails:gameplay-proof:update",
   "wails:init",
   "wails:installed-weapon:update",
+  "wails:movement-rebase",
   "wails:native-watch:update",
   "wails:resource-catalog:update",
   "wails:spoofed-bullet:check",
@@ -12601,6 +12602,7 @@ for (const [eventName, clientKey] of [
   ["wails:gameplay-proof:update", "gameplayProofUpdate"],
   ["wails:native-watch:update", "nativeWatchUpdate"],
   ["wails:action-grant:update", "actionGrantUpdate"],
+  ["wails:movement-rebase", "movementRebase"],
   ["wails:installed-weapon:update", "installedWeaponUpdate"],
   ["wails:resource-catalog:update", "resourceCatalogUpdate"],
   ["wails:spoofed-bullet:check", "spoofedBulletCheck"],
@@ -13463,7 +13465,7 @@ assert.doesNotMatch(publicInstalledObservation, /grantPlayerAction\(|recordInsta
 // this an exhaustive list rather than a list of the branches someone remembered to pin.
 assert.match(
   publicInstalledObservation,
-  /if action == 'movement' then\s*WailsSessionSecurityPrivate\.recordClientMovementWitness\(src, originResource, detail\)/,
+  /if action == 'movement' then\s*WailsSessionSecurityPrivate\.recordClientMovementWitness\(src, originResource, detail, nativeName\)/,
 );
 assert.match(
   publicInstalledObservation,
@@ -13546,7 +13548,7 @@ assert.match(server, /clientReportActionCategories = \{[\s\S]*?AntiFreeCam = \{ 
 assert.match(server, /AntiLuaMenu = \{ ui = true \}/);
 assert.match(server, /AntiVoiceExploits = \{ voice = true \}/);
 assert.match(server, /AntiWeaponSpawner = \{ weapon = true \}/);
-assert.match(server, /function WailsSessionSecurityPrivate\.hasClientReportActionWindow\(target, detectionType\)/);
+assert.match(server, /function WailsSessionSecurityPrivate\.hasClientReportActionWindow\(target, detectionType, reason\)/);
 assert.match(server, /clientReportDeliveryGraceMs = 5000/);
 assert.match(server, /expiresAt = \(expiresAt \+ WailsSessionSecurityPrivate\.clientReportDeliveryGraceMs\)/);
 assert.match(server, /WailsSessionSecurityPrivate\.clientReportActionWindows\[src\] = nil/);
@@ -13698,7 +13700,7 @@ const secureDetectionHandler = blockBetween(
 );
 assert.match(
   secureDetectionHandler,
-  /hasClientReportActionWindow\(src, detectionType\)[\s\S]*?acknowledgeDurableDetectionReport\(src, reportId, detectionType, reason, reportRevision\)/,
+  /hasClientReportActionWindow\(src, detectionType, reason\)[\s\S]*?acknowledgeDurableDetectionReport\(src, reportId, detectionType, reason, reportRevision\)/,
 );
 const heartbeatDetectionWitnessHandler = blockBetween(
   server,
@@ -13707,7 +13709,7 @@ const heartbeatDetectionWitnessHandler = blockBetween(
 );
 assert.match(
   heartbeatDetectionWitnessHandler,
-  /hasClientReportActionWindow\(src, detectionType\)[\s\S]*?acknowledgeDurableDetectionReport\(src, reportId, detectionType, reasonText, reportRevision\)/,
+  /hasClientReportActionWindow\(src, detectionType, reason\)[\s\S]*?acknowledgeDurableDetectionReport\(src, reportId, detectionType, reasonText, reportRevision\)/,
 );
 assert.match(client, /local trustedLegacyLocalGuard = \{[\s\S]*?hasGrant = hasGrant,[\s\S]*?confirm = confirm/);
 assert.match(client, /enabledAuthorityA = enabled,[\s\S]*enabledAuthorityE = enabled/);

@@ -3039,7 +3039,10 @@ deployed/getestet.
     `[%w_.-]`, höchstens 64 Zeichen, bekannte Gruppe, boolesches `active`, bei Fahrzeug-Gruppen eine Netzwerk-ID
     1 bis 65535) einer integrierten, laufenden Resource (`isInstalledIntegrationResource`, beim Setzen und bei jedem
     Lesen). Ohne Auffrischung verfällt ein Eintrag nach 180 s, nach dem Lösen gilt er noch 3 s. Disconnect und
-    `clearPlayerState` löschen den Spiegel.
+    `clearPlayerState` löschen den Spiegel. Ped-gebundene Unverwundbarkeit trägt `pedNetId`; der Server
+    vergleicht sie bei der Entscheidung mit dem aktuellen Ped. `SetPlayerInvincible` bleibt spielerbezogen.
+    Lua puffert vor Readiness nur die letzten geprüften persistenten Unverwundbarkeits-/Schadenssetter pro Native
+    bis zu 30 s und prüft das Ziel bei der Nachlieferung. Frame-Setter werden nicht nachgeliefert.
   * **Wer fragt** (`clientHolderExcuses(target, lane, now, netId)`, Tabelle `clientHolderLanes`): V181
     `replicated-invincible` (invincible, undamageable), V289 `invincible-v2` (dazu combat-proofs), V182
     `replicated-superjump`, V183 `replicated-damage-modifier`, V184 `replicated-freecam` (spectator, camera),
@@ -3047,9 +3050,9 @@ deployed/getestet.
     `slow-noclip-collision`, V246 `vehicle-godmode` (nur für das Fahrzeug mit der gespiegelten Netzwerk-ID). Die
     Gruppen `frozen`, `collision-off`, `superjump`, `player-damage` und `vehicle-invincible` kennt der Server schon;
     der Client sendet sie seit den neuen Hooks vom selben Tag (nächster Eintrag).
-  * **Zwei Plausibilitätsgrenzen.** Ein Unverwundbarkeits-Halter entschuldigt V181 und V289 nie für einen Spieler,
-    der in den letzten 10 s selbst einen Spieler getroffen hat (gelesen aus `cheatIncidents`, das der
-    `weaponDamageEvent`-Handler ohnehin für jeden Treffer auf einen Spieler füllt). Ein Unsichtbarkeits-Halter
+  * **Zwei Plausibilitätsgrenzen.** Ein ausgehender Vorfall mit Spielervictim in `cheatIncidents` hebt die
+    Unverwundbarkeits-Ausnahme für 10 s auf. V181 ignoriert dabei ein `weaponDamageEvent`, das bei der Erfassung
+    bereits nachweislich abgebrochen war. V289 behält seine bisherige Incident-Regel. Ein Unsichtbarkeits-Halter
     entschuldigt V285/V286 nur ohne gehaltene Waffe; ein unlesbarer Waffen-Read urteilt nicht.
   * **Trail (B0.2).** Jedes Setzen, Lösen und jede Ablehnung (`not-integrated`, `budget`) steht mit Herkunft
     `client-holder` im Aktions-Trail und damit im Ban-Kontext; mit DevMode zusätzlich `client holder held:` bzw.
@@ -4821,7 +4824,8 @@ deployed/getestet.
   nicht, ein Cheat, der die Sync-Daten selbst faelscht, schon.
   - `AntiReplicatedPlayerFlags`: `GetPlayerInvincible`, `IsPlayerUsingSuperJump`,
     Weapon/Melee-Damage-Modifier > 5,0 jeweils 5 s ununterbrochen -> Ban. 30 s Admission-Grace,
-    tote Spieler nie.
+    tote Spieler nie. Ein Ped-Wechsel startet eine neue Bestätigung. DevMode erfasst bei der Entscheidung
+    V181/V182/V183 mit Messwerten und der Holder-Ablehnung, `scene at ban` auch im Kick-only-Pfad.
     **Login-Bühne (2026-10-07, Owner-Freigabe nach Regel Nr. 2, nie auf einem FXServer gelaufen; seit
     2026-11-05 ohne Sichtbarkeitsbedingung, Owner-Freigabe nach Regel Nr. 2):** ein Ped, den der Server als
     eingefroren liest (`IsEntityPositionFrozen`) und der keine Waffe hält, wird für `replicated-invincible`
@@ -5093,17 +5097,19 @@ deployed/getestet.
   50 m), zählt der Server sie als Teleport-Strike; zwei Strikes in 8 s bannen. Ein Spieler, dessen
   Teleport bereits unbezeugt war, kann so durch den Reset gebannt werden. Lösung (Server-Witness für
   Wails-eigene Resets) braucht eine eigene Freigabe, weil sie die Teleport-Lane berührt.
-- **Script-Teleports setzen die Legacy-NoClip-Prüfung neu auf (Stand 2026-12-02, von Claude; Owner-Freigabe nach
-  Regel Nr. 2; nur Lua-VM, nie auf einem FXServer gelaufen).** Anlass: Crimelife, `core` versetzt Spieler per
-  `SetEntityCoordsNoOffset`, die nächste Probe von `legacyNoClipCheck` maß den Sprung von der alten sicheren Position aus,
-  zwei Teleports in 10 s = V31-Kick (die Beobachtung ging bis dahin nur an die Teleport-Lane des Servers). Jetzt merkt sich
-  `ObserveInstalledAction` für jede `movement`-Native einer integrierten Resource (nach Marker-6- und Herkunftsprüfung) das
-  Ziel lokal (`trustedSessionState.installedMovement`, kein Grant, nichts geht an den Server). Eine Probe höchstens
-  `Trusted.INSTALLED_MOVEMENT_REBASE_MS` (5 s) danach und horizontal höchstens `INSTALLED_MOVEMENT_RADIUS` (12 m, wie der
-  Client-Movement-Witness des Servers) vom Ziel verbraucht die Marke einmal und setzt die Prüfung zurück wie beim Ein-/Aussteigen
-  (`resetLegacyNc`, betrifft V21–V31). **Restrisiko:** Code in einer integrierten Resource kann sich so Teleports freischalten,
-  die diese Prüfung nicht sieht; die Server-Teleport-Lane und `noClipV1V15` sind unberührt. Test:
-  `scripts/test-installed-movement-rebase.mjs`.
+- **Script-Teleports und NoClip.** `ObserveInstalledAction` merkt sich das Ziel integrierter Movement-Natives lokal.
+  Server-Natives und erlaubte txAdmin-Aktionen mit Ziel senden zusätzlich `wails:movement-rebase` an das betroffene
+  Ped. Der Client prüft Server-Herkunft, Sitzungstoken, Sequenz und Ped-Netz-ID; die Marke gilt erst bei einem
+  beobachteten Positionssprung zum Ziel. `teleportWaypoint` sendet keine Marke: txAdmin protokolliert dort die Position
+  250 ms nach der Anfrage, also vor dem abgeblendeten Sprung; das 8-s-Fenster der Brücke bleibt. Ein Treffer innerhalb von 5 s und 12 m horizontal wird je einmal von
+  `legacyNoClipCheck` und V13/V14 verbraucht. Legacy setzt seine Positionsbaselines neu, V13/V14 verwerfen die alte
+  Rücksetzposition und warten am Ziel höchstens 3 s auf Boden. Der vorhandene Report-Grant ist davon unabhängig.
+  Der serverseitige Fahrzeug-Reportpfad liest einen separaten einmaligen Client-Witness nur für V66 und V125.
+  Native-Typ, aktuelle Fahrzeug-Netz-ID, Position, Verbindung und Resource müssen passen. Das Budget beträgt
+  vier Reports in 60 s mit eigenem Fenster ab dem ersten verbrauchten Report. Die OneSync-Teleport-Lane verbraucht
+  ihren Witness unabhängig. Kommt eine Server-Marke erst nach der Landeprobe an, verbraucht sie keine ruhende Probe;
+  dort entschuldigt nur der Report-Grant des Servers. Tests in
+  `scripts/test-installed-movement-rebase.mjs`, `scripts/test-txadmin-bridge.mjs` und `scripts/test-server-authority.mjs`.
 - NoClip-Proben dürfen den Spielerzustand nicht verändern. Insbesondere kein `SetEntityCoords` als
   Detection-Test. Einzige Ausnahme ist der Flag-Reset von V13/V14 (siehe „V13/V14: drei Flags, Reset bei
   Flag 1 und 2“ unten): er setzt die Position zurück und ist Durchsetzung, kein Test. Einzelne Client-Native-Mismatches brauchen zeitliche Bestätigung; Teleport,

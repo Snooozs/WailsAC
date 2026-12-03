@@ -450,7 +450,15 @@ const witnessVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(witnessVm);
 const witnessVector = `
   local now = 0
+  local sessionTokens, sent = { [1] = 'session' }, {}
+  local position, vehicle, networkId = { x = 100.0, y = 200.0, z = 30.0 }, 81, 51
+  local trustedPcall = pcall
   function GetGameTimer() return now end
+  function GetPlayerPed() return 11 end
+  function GetVehiclePedIsIn(ped) assert(ped == 11); return vehicle end
+  function NetworkGetNetworkIdFromEntity(entity) return entity == 11 and 61 or networkId end
+  function GetEntityCoords(entity) assert(entity == vehicle); return position end
+  function TriggerClientEvent(...) sent[#sent + 1] = { ... } end
   function logDev() end
   function pushPlayerDevLog() end
 ${loggerBeforeWitness}
@@ -497,6 +505,62 @@ ${loggerAfterWitness}
   assert(P.consumeClientMovementWitness(1, here) == false, 'a reconnect must invalidate the witness')
   assert(P.recordClientMovementWitness(2, 'esx', here) == false, 'an unknown player must be rejected')
   assert(P.consumeClientMovementWitness(2, here) == false)
+  assert(P.movementWitnessDestination({ x = 1, z = 3 }) == nil, 'missing coordinate fails closed')
+  assert(P.pushMovementRebase(1, here), 'authoritative destination is delivered')
+  assert(P.pushMovementRebase(1, there), 'consecutive teleports are delivered independently')
+  assert(sent[1][1] == 'wails:movement-rebase' and sent[1][2] == 1 and sent[1][3] == 'session')
+  assert(sent[1][4] + 1 == sent[2][4] and sent[1][5] == 61 and sent[1][6] == 100 and sent[2][6] == 500)
+  assert(not P.pushMovementRebase(2, here) and not P.pushMovementRebase(1, {}), 'require session and position')
+
+  local function claim(native, who)
+    return P.recordClientMovementWitness(1, who or 'esx', { x = 100, y = 200, z = 30, vehicleNetId = 51 }, native)
+  end
+  local function vehicleReport(code, lane)
+    return P.consumeVehicleReportWitness(1, lane or 'AntiTeleportInVehicle', 'reason (' .. code .. ')')
+  end
+  assert(claim('TaskWarpPedIntoVehicle'))
+  assert(not vehicleReport('V125') and not vehicleReport('V126'), 'entry witness is not a generic report window')
+  assert(not vehicleReport('V66', 'SpeedHack'), 'a vehicle arrival does not explain speed')
+  networkId = 52
+  assert(not vehicleReport('V66'), 'same position in a different vehicle is rejected')
+  networkId, position = 51, there
+  assert(not vehicleReport('V66'), 'same vehicle parked far from the witness is rejected')
+  position = here
+  assert(P.consumeClientMovementWitness(1, here), 'OneSync movement can use the same event independently')
+  assert(vehicleReport('V66') and not vehicleReport('V66'), 'vehicle report is independently single use')
+  assert(claim('SetEntityCoordsNoOffset') and vehicleReport('V125'), 'warping the occupied vehicle covers V125')
+  assert(claim('SetPedIntoVehicle', 'evil') and not vehicleReport('V66'), 'wrong resource is rejected')
+  assert(claim('SetPedIntoVehicle'))
+  now = now + 5000
+  assert(not vehicleReport('V66'), 'expires at the witness TTL')
+  assert(claim('SetPedIntoVehicle'))
+  P.connectionEpochs[1] = 9
+  assert(not vehicleReport('V66'), 'a previous connection is rejected')
+  for _ = 1, 4 do assert(claim('SetPedIntoVehicle') and vehicleReport('V66')) end
+  assert(claim('SetPedIntoVehicle') and not vehicleReport('V66'), 'vehicle report budget is bounded')
+  now = now + 60000
+  assert(claim('SetPedIntoVehicle') and vehicleReport('V66'), 'the vehicle report budget refills after its window')
+
+  P.connectionEpochs[1] = 21
+  assert(claim('TaskWarpPedIntoVehicle'))
+  assert(not P.consumeVehicleReportWitness(1, 'SpeedHack', 'Player tried to use speedhack (V68)'),
+    'a teleport witness never excuses V68')
+  assert(not vehicleReport('V68'), 'V68 is no vehicle arrival report')
+  assert(vehicleReport('V66'), 'refusing V68 leaves the entry witness unspent')
+  assert(claim('SetEntityCoordsNoOffset') and vehicleReport('V125'))
+  assert(P.consumeClientMovementWitness(1, here), 'a spent vehicle report leaves the OneSync witness usable')
+
+  P.connectionEpochs[1] = 22
+  for _ = 1, 3 do assert(claim('SetPedIntoVehicle') and vehicleReport('V66')) end
+  now = now + 59000
+  assert(claim('SetPedIntoVehicle'))
+  now = now + 2000
+  assert(vehicleReport('V66'), 'a fresh witness recorded late in the window survives the window rollover')
+  assert(P.consumeClientMovementWitness(1, here), 'the OneSync lane window rolls over on its own')
+  assert(claim('SetPedIntoVehicle') and vehicleReport('V66'), 'the OneSync rollover does not refill vehicle reports early')
+  assert(claim('SetPedIntoVehicle') and vehicleReport('V66'))
+  assert(claim('SetPedIntoVehicle') and vehicleReport('V66'))
+  assert(claim('SetPedIntoVehicle') and not vehicleReport('V66'), 'the vehicle window counts from its own start')
 `;
 assert.equal(lauxlib.luaL_loadstring(witnessVm, to_luastring(witnessVector)), 0);
 assert.equal(
@@ -504,6 +568,22 @@ assert.equal(
   0,
   `client movement witness vector failed: ${lua.lua_tojsstring(witnessVm, -1)}`,
 );
+for (const [label, original, mutated] of [
+  ["vehicle ID ignored", "destination.vehicleNetId == netId", "true"],
+  ["vehicle witness reused", "destination.vehicleReportUsed = true", ""],
+  ["vehicle witness expires late", "P.timerElapsed(now, destination.at) < P.clientMovementWitnessTtlMs", "true"],
+  ["vehicle report budget ignored", "if spent >= P.clientMovementWitnessBudget then return false end", ""],
+  ["vehicle report budget never refills", "        spent = 0\n    end\n    if spent >= P.clientMovementWitnessBudget", "    end\n    if spent >= P.clientMovementWitnessBudget"],
+  ["vehicle report window never starts", "if spent == 0 then state.vehicleWindowStartedAt = now end", ""],
+  ["V68 matches the vehicle witness", "if detectionType ~= 'AntiTeleportInVehicle' then return false end", ""],
+]) {
+  assert.ok(witnessVector.includes(original), `movement witness mutation anchor missing: ${label}`);
+  const vm = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(vm);
+  assert.equal(lauxlib.luaL_loadstring(vm, to_luastring(witnessVector.replace(original, mutated))), 0);
+  assert.notEqual(lua.lua_pcall(vm, 0, 0, 0), 0, `movement witness mutation survived: ${label}`);
+  lua.lua_close(vm);
+}
 
 // The client weapon witness. It is deliberately weaker than the two above - it issues a persistent
 // attribution rather than suppressing one adjudication - so what the vector pins is the shape that
@@ -799,7 +879,7 @@ const healthConstants = ["clientHealthRefillWitnessTtlMs", "clientHealthRefillWi
   }).join("\n");
 for (const carrier of [healthHeartbeatSource, healthSecureSource]) {
   for (const gate of ["resolveDetectionConfig(", "clientReadyIssued", "reportConfig[detectionType] ~= true",
-    "hasGameplayBypass(src, detectionType)", "hasClientReportActionWindow(src, detectionType)"]) {
+    "hasGameplayBypass(src, detectionType)", "hasClientReportActionWindow(src, detectionType, reason)"]) {
     assertOrdered(carrier, gate, "suppressInstalledHealthRefillReport(");
   }
 }

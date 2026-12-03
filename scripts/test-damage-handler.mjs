@@ -507,7 +507,7 @@ const mutations = [
   ["the shooter's ped is not read again after a suspension", (s) => s.replace("        if mayHaveYielded then\n            senderPedExists =", "        if false then\n            senderPedExists =")],
   ["the invincibility lane trusts the target from before a suspension", (s) => s.replace("            if mayHaveYielded then\n                targetPed =", "            if false then\n                targetPed =")],
   ["the invincibility lane ignores the shooter's ped", (s) => s.replace("            if target and senderPedExists then", "            if target then")],
-  ["the first hit-player record ignores the owner", (s) => s.replace("        if hitOwner and hitOwner ~= sender then\n            WailsSessionSecurityPrivate.recordCheatIncident(", "        if hitOwner then\n            WailsSessionSecurityPrivate.recordCheatIncident(")],
+  ["the first hit-player record ignores the owner", (s) => s.replace("        if hitOwner and hitOwner ~= sender then\n            local P = WailsSessionSecurityPrivate", "        if hitOwner then\n            local P = WailsSessionSecurityPrivate")],
 ];
 const uncaught = [];
 for (const [name, mutate] of mutations) {

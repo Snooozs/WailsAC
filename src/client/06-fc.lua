@@ -878,6 +878,7 @@ threadRuntime.create(function()
         state.ped = ped or 0
         state.ragdollSince = nil
         state.externalRagdoll = false
+        state.teleportSettle = nil
         if preserveEvidence == true then return end
         state.safeCoords = nil
         state.universalWarns = 0
@@ -1024,6 +1025,25 @@ threadRuntime.create(function()
         sampleGround(ped)
     end
 
+    local function universalTeleportSettling(ped, coords, now, height)
+        if Trusted.installedMovementRebase(coords, now, ped, 'variants', state.lastCoords) then
+            state.teleportSettle = { at = now, coords = coords }
+            state.safeCoords = nil
+            state.universalWarns = 0
+        end
+        local settle = state.teleportSettle
+        if not settle then return false end
+        local dx, dy = coords.x - settle.coords.x, coords.y - settle.coords.y
+        local radius = Trusted.INSTALLED_MOVEMENT_RADIUS
+        if (now - settle.at) % 4294967296 >= 3000 or dx * dx + dy * dy > radius * radius
+            or height < 1.5 and PN.HasCollisionLoadedAroundEntity(ped)
+        then
+            state.teleportSettle = nil
+            return false
+        end
+        return true
+    end
+
     local function variantsCheck() LPH_ATTRIBUTES(PRESET(FAST))
         local ped = PN.PlayerPedId()
         local playerId = PN.PlayerId()
@@ -1051,8 +1071,6 @@ threadRuntime.create(function()
             state.universalWindowAt = now
             state.universalWarns = 0
         end
-        if not state.safeCoords then state.safeCoords = coords end
-
         local ragdoll = PN.IsPedRagdoll(ped)
         if ragdoll then
             if state.ragdollSince == nil then
@@ -1138,7 +1156,9 @@ threadRuntime.create(function()
             and not PN.IsPedJumping(ped)
             and not PN.IsPedRunningRagdollTask(ped)
             and (PN.IsPedWalking(ped) or PN.IsPedRunning(ped))
-        if universalAnomaly then
+        if universalTeleportSettling(ped, coords, now, height) then
+            state.universalWarns = 0
+        elseif universalAnomaly then
             state.universalWarns = state.universalWarns + 1
             if state.universalWarns >= 3 then
                 state.universalWarns = 0
@@ -1659,12 +1679,18 @@ end, 'noClipV1V15')
                         legacyNc.lastSample = coords
                         legacyNc.lastSampleAt = legacyNcNative('GetGameTimer', 0)
                         return
-                    elseif Trusted.installedMovementRebase(coords, legacyNcNative('GetGameTimer', 0)) then
+                    elseif Trusted.installedMovementRebase(
+                        coords, legacyNcNative('GetGameTimer', 0), ped, 'legacy', legacyNc.lastSample
+                    ) then
                         resetLegacyNc()
                         legacyNc.ped = ped
                         legacyNc.wasInVehicle = inVehicle
                         legacyNc.lastSample = coords
                         legacyNc.lastSampleAt = legacyNcNative('GetGameTimer', 0)
+                        if height < 1.5 then
+                            legacyNc.lastSafeCoords = coords
+                            legacyNc.lastSafeTime = legacyNc.lastSampleAt
+                        end
                         return
                     end
 

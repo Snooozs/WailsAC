@@ -1,5 +1,16 @@
 # TODO
 
+- [ ] **Livetest Script-Teleport-Rebase und V181-Holder (Stand 2026-12-03, nur Lua-VM).** Testbox, `NoClip`,
+      `AntiTeleportInVehicle` und `AntiReplicatedPlayerFlags` an, DevMode an: (1) ein integriertes Client- und ein
+      Server-Script setzen den Spieler zweimal im Abstand von 4 bis 9 s per `SetEntityCoords(NoOffset)` 300 m weit
+      und einmal hoch in die Luft: kein V31, kein V13/V14 und kein Zurücksetzen auf die alte Position. (2) txAdmin
+      `teleportCoords`, `teleportPlayer`, `summonPlayer` und Waypoint je zweimal in 10 s: kein NoClip-Report, der
+      Waypoint läuft nur über das 8-s-Fenster. (3) Garagen-/Impound-Script mit `SetPedIntoVehicle` bzw. Versetzen des
+      besetzten Fahrzeugs: kein V66/V125. (4) Ein Spawn-Script, das vor der Bereitschaft von Wails
+      `SetEntityInvincible(ped, true)` setzt (Crimelife-Fall vom 2026-12-02): kein V181, im Dev-Log steht der
+      Holder; nach Respawn ohne erneutes Setzen muss V181 wieder greifen. (5) Kommt der Rebase-Event vor oder nach
+      dem Sprung an (Dev-Log)? Kommt er danach, entschuldigt nur der Report-Grant des Servers.
+
 - [ ] **Livetest V195 nach dem Fix vom 2026-11-12 (Teleport, Warp in fremdes Fahrzeug).** Zu zweit auf der
       Testbox, `Teleport` an, DevMode an: (1) Fahrer aus einem rollenden Auto ziehen (NPC und Mitspieler) und
       als Beifahrer in ein langsam fahrendes Auto steigen: kein `Teleport (V195)`, im Dev-Log steht stattdessen

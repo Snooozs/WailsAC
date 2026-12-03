@@ -2131,7 +2131,7 @@ function isIgnoredEvent(eventName) {
     try {
       now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
       if (action !== "entity") {
-        observationKey = `${action}\0${nativeName}`;
+        observationKey = isServer && action === "movement" ? `${action}\0${nativeName}\0${target}` : `${action}\0${nativeName}`;
         detailKey = observationDetailKey(detail);
         previous = lastObservation.get(observationKey);
         const minimumInterval = persistentObservationNatives.has(nativeName) ? 1000 : 250;
@@ -2274,22 +2274,28 @@ function isIgnoredEvent(eventName) {
     return { entityNetId, value };
   }
 
-  // Where the native sends the player: the client excuses a teleport only if it lands there (same
-  // resolvers as shared.lua). Server side the witness needs no destination.
-  function coordinateDestination(_target, x, y, z) {
+  function coordinateDestination(entity, x, y, z) {
     x = Number(x); y = Number(y); z = Number(z);
-    if (isServer || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return undefined;
-    return { x, y, z };
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return undefined;
+    const detail = { x, y, z };
+    if (!isServer && typeof GetVehiclePedIsIn === "function") {
+      const ped = PlayerPedId();
+      const vehicle = GetVehiclePedIsIn(ped, false);
+      if (vehicle && (entity === ped || entity === vehicle)) {
+        detail.vehicleNetId = vehicleStateDetail(vehicle).entityNetId;
+      }
+    }
+    return detail;
   }
   function vehicleDestination(_ped, vehicle) {
-    if (isServer || typeof GetEntityCoords !== "function" || !vehicle) return undefined;
+    if (typeof GetEntityCoords !== "function" || !vehicle) return undefined;
     const coords = GetEntityCoords(vehicle);
     if (coords == null) return undefined;
     const x = Number(Array.isArray(coords) ? coords[0] : coords.x);
     const y = Number(Array.isArray(coords) ? coords[1] : coords.y);
     const z = Number(Array.isArray(coords) ? coords[2] : coords.z);
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return undefined;
-    return { x, y, z };
+    return { x, y, z, vehicleNetId: vehicleStateDetail(vehicle).entityNetId };
   }
   // A script moving the player's own vehicle moves the player with it (garage, interior, impound).
   // Server side only the driver counts: an empty car's network owner is just whoever stands nearby.

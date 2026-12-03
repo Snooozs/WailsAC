@@ -1177,6 +1177,7 @@ local AUTHORITATIVE_CLIENT_EVENTS = {
     gameplayProofUpdate = 'wails:gameplay-proof:update',
     nativeWatchUpdate = 'wails:native-watch:update',
     actionGrantUpdate = 'wails:action-grant:update',
+    movementRebase = 'wails:movement-rebase',
     spoofedBulletCheck = 'wails:spoofed-bullet:check',
     installedWeaponUpdate = 'wails:installed-weapon:update',
     resourceCatalogUpdate = 'wails:resource-catalog:update',
@@ -2440,19 +2441,31 @@ if Trusted.registerInstalledActionExport then
         trustedSessionState.installedPlateActionAt = privatePinnedNative('GetGameTimer')()
         return true
     end
-    function Trusted.noteInstalledMovement(detail, now)
-        trustedSessionState.installedMovement = { at = now, x = detail.x, y = detail.y, used = false }
+    function Trusted.noteInstalledMovement(detail, now, ped, server)
+        local stamps = trustedSessionState.installedMovement or {}
+        if #stamps >= 4 then Trusted.table.remove(stamps, 1) end
+        stamps[#stamps + 1] = { at = now, x = detail.x, y = detail.y, ped = ped, server = server }
+        trustedSessionState.installedMovement = stamps
     end
-    function Trusted.installedMovementRebase(coords, now)
-        local stamp = trustedSessionState.installedMovement
-        if Trusted.type(stamp) ~= 'table' or stamp.used or coords == nil then return false end
-        if (now - stamp.at) % 4294967296 > Trusted.INSTALLED_MOVEMENT_REBASE_MS then return false end
-        local dx, dy = coords.x - stamp.x, coords.y - stamp.y
-        if dx * dx + dy * dy > Trusted.INSTALLED_MOVEMENT_RADIUS * Trusted.INSTALLED_MOVEMENT_RADIUS then
-            return false
+    function Trusted.installedMovementRebase(coords, now, ped, lane, previous)
+        local stamps = trustedSessionState.installedMovement
+        if stamps == nil or coords == nil then return false end
+        local radiusSquared = Trusted.INSTALLED_MOVEMENT_RADIUS * Trusted.INSTALLED_MOVEMENT_RADIUS
+        for index = #stamps, 1, -1 do
+            local stamp = stamps[index]
+            if (now - stamp.at) % 4294967296 > Trusted.INSTALLED_MOVEMENT_REBASE_MS then
+                Trusted.table.remove(stamps, index)
+            elseif not stamp[lane] and stamp.ped == ped then
+                local dx, dy = coords.x - stamp.x, coords.y - stamp.y
+                if dx * dx + dy * dy <= radiusSquared
+                    and (not stamp.server or (previous and #(coords - previous) > 5.0))
+                then
+                    stamp[lane] = true
+                    return true
+                end
+            end
         end
-        stamp.used = true
-        return true
+        return false
     end
     function Trusted.managedObservationResource(unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
@@ -2761,7 +2774,13 @@ if Trusted.registerInstalledActionExport then
             then
                 return false
             end
+            local vehicleNetId = detail.vehicleNetId
             detail = { x = x, y = y, z = z }
+            if Trusted.type(vehicleNetId) == 'number' and vehicleNetId == Trusted.math.floor(vehicleNetId)
+                and vehicleNetId >= 1 and vehicleNetId <= 65535
+            then
+                detail.vehicleNetId = vehicleNetId
+            end
         end
         local markerOk, marker = Trusted.pcall(
             protectedDynamicFunctions.GetResourceMetadata,
@@ -2782,7 +2801,7 @@ if Trusted.registerInstalledActionExport then
             trustedSessionState.installedCameraActionAt = now
             Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)
         end
-        if action == 'movement' then Trusted.noteInstalledMovement(detail, now) end
+        if action == 'movement' then Trusted.noteInstalledMovement(detail, now, protectedDynamicFunctions.PlayerPedId()) end
         if nativeName == 'SetWeaponRecoilShakeAmplitude' then
             return Trusted.recordInstalledRecoilState(invokingResource, detail)
         end
@@ -2801,6 +2820,7 @@ if Trusted.registerInstalledActionExport then
                 local holders = trustedSessionState.installedProtectionHolders
                 local active = (group == 'undamageable') ~= on
                 local key = invokingResource .. '\0' .. group
+                if nativeName == 'SetPlayerInvincible' then key = key .. '\0player' end
                 if active then
                     holders[key] = { group = group, resource = invokingResource,
                         ped = nativeName ~= 'SetPlayerInvincible' and protectedDynamicFunctions.PlayerPedId() or nil }
@@ -2888,11 +2908,12 @@ do
     }
     Trusted.HolderMirror = M
 
-    function M.add(desired, bridges, resource, group, netId)
+    function M.add(desired, bridges, resource, group, netId, pedNetId)
         if desired.count >= M.LIMIT or bridges[resource .. '\0js'] ~= nil then return end
         local key = resource .. '\0' .. group .. '\0' .. Trusted.string.format('%.0f', netId or 0)
+        if pedNetId ~= nil then key = key .. '\0' .. Trusted.string.format('%.0f', pedNetId) end
         if desired.keys[key] == nil then
-            desired.keys[key] = { resource = resource, group = group, netId = netId }
+            desired.keys[key] = { resource = resource, group = group, netId = netId, pedNetId = pedNetId }
             desired.count = desired.count + 1
         end
     end
@@ -2907,10 +2928,20 @@ do
         end
         local bridges = trustedSessionState.installedEventBridges
         local ped = protectedDynamicFunctions.PlayerPedId()
+        local pedNetId = nil
         for _, holder in Trusted.pairs(protection) do
             local wire = M.groups[holder.group]
             if wire ~= nil and (holder.ped == nil or holder.ped == ped) then
-                M.add(desired, bridges, holder.resource, wire, nil)
+                if holder.ped ~= nil and (wire == 'invincible' or wire == 'undamageable') then
+                    if pedNetId == nil then
+                        local ok, value = Trusted.pcall(protectedDynamicFunctions.NetworkGetNetworkIdFromEntity, ped)
+                        pedNetId = ok and Trusted.type(value) == 'number' and value >= 1 and value <= 65535
+                            and value == Trusted.math.floor(value) and value or false
+                    end
+                    if pedNetId then M.add(desired, bridges, holder.resource, wire, nil, pedNetId) end
+                else
+                    M.add(desired, bridges, holder.resource, wire, nil)
+                end
             end
         end
         local vehicle = nil
@@ -2953,6 +2984,7 @@ do
         if budget.count >= M.BUDGET then return false end
         if secureSend('installed_holder', {
             resource = entry.resource, group = entry.group, active = active, netId = entry.netId,
+            pedNetId = entry.pedNetId,
         }, 'normal') ~= true then
             return false
         end

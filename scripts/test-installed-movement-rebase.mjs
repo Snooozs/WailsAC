@@ -25,11 +25,19 @@ function between(source, start, endLine, label) {
   return source.slice(first, last + endLine.length);
 }
 
-const stampFns = extract(
+const stampFns = between(
   client,
-  "    function Trusted.noteInstalledMovement(detail, now)",
-  "        stamp.used = true\n        return true\n    end",
+  "    function Trusted.noteInstalledMovement(",
+  "    function Trusted.managedObservationResource",
   "stamp helpers",
+).replace(/    function Trusted\.managedObservationResource$/, "");
+const rebaseHandler = extract(client, "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.movementRebase)", "\nend)", "server rebase handler");
+const variantSettle = between(client, "    local function universalTeleportSettling(", "\n    end\n", "V13/V14 settle");
+const variantSite = between(
+  client,
+  "        if universalTeleportSettling(ped, coords, now, height) then",
+  "        else\n            state.safeCoords = coords\n        end\n",
+  "V13/V14 call site",
 );
 const constants = extract(client, "    Trusted.INSTALLED_MOVEMENT_REBASE_MS = 5000", "Trusted.INSTALLED_MOVEMENT_RADIUS = 12.0", "constants");
 const strike = between(client, "    local function legacyNcStrike(name, threshold, windowMs, reason)", "\n    end\n", "strike");
@@ -39,7 +47,7 @@ const check = between(client, "        local function legacyNoClipCheck()", "\n 
 const confirmWindow = client.match(/local LEGACY_NC_CONFIRM_WINDOW_MS = (\d+)/)[1];
 
 // The export stamps only after the integration marker and the provenance check, and only for movement natives.
-const exportBody = extract(client, "Trusted.registerInstalledActionExport, 'ObserveInstalledAction'", "if action == 'movement' then Trusted.noteInstalledMovement(detail, now) end", "export");
+const exportBody = extract(client, "Trusted.registerInstalledActionExport, 'ObserveInstalledAction'", "if action == 'movement' then Trusted.noteInstalledMovement(", "export");
 assert.ok(exportBody.indexOf("unmanaged == true and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true") > 0);
 assert.ok(exportBody.indexOf("if not markerOk or marker ~= '6' then return false end") > 0);
 assert.ok(exportBody.indexOf("resourceState ~= 'started'") > 0);
@@ -59,8 +67,18 @@ local trustedSessionState = {}
 local function LPH_ATTRIBUTES() end
 local function PRESET() end
 local FAST = false
-local Trusted = { type = type, math = math, pcall = pcall }
+local Trusted = { type = type, math = math, pcall = pcall, table = table }
 local world, bans = {}, {}
+local state, PN = {}, { HasCollisionLoadedAroundEntity = function() return world.collision end }
+local sessionToken, rebase = 'current', nil
+local AUTHORITATIVE_CLIENT_EVENTS = { movementRebase = 'test-rebase' }
+local function internalRegisterNetEvent() end
+local function internalAddEventHandler(_, handler) rebase = handler end
+local function isAuthoritativeServerEvent() return world.authoritative end
+local protectedDynamicFunctions = {
+    PlayerPedId = function() return 1 end,
+    NetworkGetNetworkIdFromEntity = function() return 91 end,
+}
 local LEGACY_NC_CONFIRM_WINDOW_MS = ${confirmWindow}
 local legacyNc = { counters = {}, counterTimes = {}, warns = 0, suspectA = 0, lastSampleAt = 0, lastWarnTime = 0 }
 local function trustedBanPlayer(name, reason) bans[#bans + 1] = reason end
@@ -85,19 +103,30 @@ local function legacyNcNative(name, fallback, ...)
     return value
 end
 local function privatePinnedNative(name)
+    if name == 'GetGameTimer' then return function() return world.clock end end
+    if name == 'SetEntityCoords' then
+        return function(_, x, y, z) world.resets[#world.resets + 1] = vec(x, y, z) end
+    end
     assert(name == 'GetGroundZFor_3dCoord', name)
     return function(x, y, z) return true, z - world.height end
 end
 ${parts.constants}
 ${parts.stampFns}
+${parts.rebaseHandler}
+${parts.variantSettle}
+local function universalStep(ped, coords, now, height, universalAnomaly)
+${parts.variantSite}
+end
 ${parts.strike}
 ${parts.reset}
 ${parts.movement}
 ${parts.check}
 
 local function fresh()
-    world = { clock = 100000, pos = vec(0, 0, 30), speed = 1.2, height = 1.0 }
+    world = { clock = 100000, pos = vec(0, 0, 30), speed = 1.2, height = 1.0, resets = {} }
     trustedSessionState.installedMovement = nil
+    trustedSessionState.movementRebaseSequence = nil
+    state = {}
     bans = {}
     resetLegacyNc()
     legacyNc.ped = 0
@@ -113,7 +142,7 @@ local function walk(n)
 end
 -- a script teleport to (x, y): the export stamps the target, the ped lands slightly above the ground
 local function teleport(x, y, stamp, landX, landY)
-    if stamp then Trusted.noteInstalledMovement({ x = x, y = y, z = 30 }, world.clock) end
+    if stamp then Trusted.noteInstalledMovement({ x = x, y = y, z = 30 }, world.clock, 1, stamp == 'server') end
     world.clock = world.clock + 1500
     world.pos = vec(landX or x, landY or y, 31)
     world.height = 2.0
@@ -128,6 +157,40 @@ check('two unexplained teleports in ten seconds kick (the live case)', bans[1], 
 fresh() walk(3)
 teleport(300, 0, true) walk(1) teleport(600, 0, true) walk(1)
 check('two script teleports never kick', #bans, 0)
+fresh() walk(3)
+teleport(300, 0, 'server') walk(2) teleport(600, 0, 'server') walk(1)
+check('two server teleports 4.5 seconds apart do not add a strike', #bans, 0)
+
+-- gaps of 3, 4.5, 6, 7.5 and 9 s between two teleports: inside the 10 s V31 window and past the 3 s settle
+for gap = 1, 5 do
+    for _, origin in ipairs({ 'client', 'server' }) do
+        fresh() walk(3)
+        teleport(300, 0, origin) walk(gap) teleport(600, 0, origin) walk(1)
+        check(origin .. ' teleports ' .. (gap + 1) * 1.5 .. ' s apart never kick', #bans, 0)
+    end
+    fresh() walk(3)
+    teleport(300, 0, false) walk(gap) teleport(600, 0, false) walk(1)
+    check('unexplained teleports ' .. (gap + 1) * 1.5 .. ' s apart still kick', bans[1], V31)
+end
+
+-- txAdmin and server natives: the hint can reach the client before the faded jump
+local function slowTeleport(x, y)
+    Trusted.noteInstalledMovement({ x = x, y = y, z = 30 }, world.clock, 1, true)
+    world.clock = world.clock + 1500
+    legacyNoClipCheck()
+    world.clock = world.clock + 1500
+    world.pos = vec(x, y, 31)
+    world.height = 2.0
+    legacyNoClipCheck()
+end
+fresh() walk(3)
+slowTeleport(300, 0) walk(1) slowTeleport(600, 0) walk(1)
+check('a server hint waits for the jump that follows it', #bans, 0)
+fresh() walk(3)
+teleport(300, 0, false)
+Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock, 1, true)
+walk(1) teleport(600, 0, false) walk(1)
+check('a server hint after the landing sample never rebases a standing ped', bans[1], V31)
 
 fresh() walk(3)
 for index = 1, 6 do teleport(300 * index, 0, true) walk(1) end
@@ -142,18 +205,95 @@ teleport(300, 0, true, 305, 8) walk(1) teleport(600, 0, true, 595, -9) walk(1)
 check('landing within twelve metres of the target is the teleport', #bans, 0)
 
 fresh() walk(3)
-Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock - 5600)
+Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock - 5600, 1)
 teleport(300, 0, false) walk(1)
 teleport(600, 0, false) walk(1)
 check('stale stamp: both jumps count', bans[1], V31)
 
 fresh()
-Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock)
-check('a fresh stamp near the ped rebases', Trusted.installedMovementRebase(vec(305, 3, 31), world.clock + 1500), true)
-check('a stamp is used once', Trusted.installedMovementRebase(vec(305, 3, 31), world.clock + 1600), false)
-Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock)
-check('height is not part of the match', Trusted.installedMovementRebase(vec(300, 0, 900), world.clock + 100), true)
-check('no stamp, no rebase', (function() trustedSessionState.installedMovement = nil return Trusted.installedMovementRebase(vec(0, 0, 0), world.clock) end)(), false)
+Trusted.noteInstalledMovement({ x = 300, y = 0, z = 30 }, world.clock, 1)
+check('a fresh stamp near the ped rebases', Trusted.installedMovementRebase(vec(305, 3, 31), world.clock + 1500, 1, 'legacy'), true)
+check('a stamp is used once in a lane', Trusted.installedMovementRebase(vec(305, 3, 31), world.clock + 1600, 1, 'legacy'), false)
+check('the same stamp is available independently to variants', Trusted.installedMovementRebase(vec(300, 0, 900), world.clock + 1600, 1, 'variants'), true)
+check('the variants lane consumes its copy once', Trusted.installedMovementRebase(vec(300, 0, 900), world.clock + 1700, 1, 'variants'), false)
+
+fresh()
+local landing, origin = vec(300, 0, 50), vec(0, 0, 30)
+local function airborneAt(ped, at, delta, height)
+    return universalTeleportSettling(ped, at, world.clock + delta, height or 10)
+end
+state.lastCoords, state.safeCoords, state.universalWarns = origin, origin, 2
+world.collision, world.authoritative = true, false
+rebase('current', 1, 91, 300, 0, 50)
+check('local delivery cannot set a server rebase', airborneAt(1, landing, 0), false)
+world.authoritative = true
+rebase('old', 1, 91, 300, 0, 50)
+check('another session cannot set a rebase', airborneAt(1, landing, 0), false)
+rebase('current', 1, 92, 300, 0, 50)
+check('wrong ped network ID cannot set a rebase', airborneAt(1, landing, 0), false)
+rebase('current', 2, 91, 300, 0, 50)
+state.lastCoords = landing
+check('an unchanged position cannot use a server waypoint hint', airborneAt(1, landing, 0), false)
+state.lastCoords = origin
+check('respawned ped cannot use a previous ped mark', airborneAt(2, landing, 0), false)
+check('above-ground arrival settles even with loaded collision', airborneAt(1, landing, 0), true)
+check('stale safe position discarded', state.safeCoords, nil)
+check('old anomaly flags cleared', state.universalWarns, 0)
+check('settle persists briefly', airborneAt(1, landing, 2000), true)
+rebase('current', 2, 91, 300, 0, 50)
+check('expiry and replay do not extend settle', airborneAt(1, landing, 3000), false)
+rebase('current', 3, 91, 300, 0, 50)
+check('fresh server mark can settle again', airborneAt(1, landing, 0), true)
+check('loaded ground ends settling', airborneAt(1, landing, 1000, 1), false)
+rebase('current', 4, 91, 300, 0, 50)
+check('a new genuine movement may settle', airborneAt(1, landing, 0), true)
+check('leaving the destination ends settling', airborneAt(1, vec(318, 0, 50), 1000), false)
+
+-- the V13/V14 call site: a confirmed arrival drops the old reset position, everything else is judged
+local function v1315(coords, height, anomaly, collision)
+    world.clock = world.clock + 1500
+    world.collision = collision ~= false
+    universalStep(1, coords, world.clock, height, anomaly)
+    state.lastCoords = coords
+end
+local function v1315Fresh()
+    fresh()
+    world.authoritative = true
+    state = { universalWarns = 0 }
+    v1315(vec(0, 0, 30), 1.0, false)
+    v1315(vec(1, 0, 30), 1.0, false)
+end
+local up = vec(300, 0, 60)
+v1315Fresh()
+v1315(up, 30, true) v1315(up, 30, true)
+check('an unconfirmed jump is pulled back to the last ground position', #world.resets, 2)
+check('the pull-back target is the old ground position', world.resets[1].x, 1)
+v1315(up, 30, true)
+check('the third unconfirmed anomaly is V13', bans[1], 'Player tried to use noclip (V13)')
+
+v1315Fresh()
+rebase('current', 10, 91, 300, 0, 60)
+v1315(up, 30, true) v1315(up, 30, true)
+check('a confirmed arrival is never pulled back to the old position', #world.resets, 0)
+check('no flag while the arrival settles', state.universalWarns, 0)
+v1315(up, 30, true) v1315(up, 30, true) v1315(up, 30, true)
+check('after the settle window the samples are judged again', bans[1], 'Player tried to use noclip (V14)')
+check('without a ground position there is nothing to pull back to', #world.resets, 0)
+
+v1315Fresh()
+rebase('current', 11, 91, 300, 0, 31)
+v1315(vec(300, 0, 31), 1.0, false)
+check('landing on loaded ground stores the new reset position', state.safeCoords and state.safeCoords.x, 300)
+v1315(up, 30, true) v1315(up, 30, true)
+check('a later anomaly at the target uses the new ground position', world.resets[1] and world.resets[1].x, 300)
+
+v1315Fresh()
+rebase('current', 12, 91, 300, 0, 60)
+world.authoritative = false
+rebase('current', 13, 91, 900, 0, 60)
+world.authoritative = true
+v1315(vec(900, 0, 60), 30, true) v1315(vec(900, 0, 60), 30, true)
+check('a forged hint does not settle its destination', #world.resets, 2)
 
 return cases
 `;
@@ -169,18 +309,25 @@ function run(parts) {
   return lua.lua_tonumber(L, -1);
 }
 
-const parts = { constants, stampFns, strike, reset, movement, check };
+const parts = { constants, stampFns, rebaseHandler, variantSettle, variantSite, strike, reset, movement, check };
 const cases = run(parts);
 
 const mutations = [
   [
     "no rebase in the check",
     "check",
-    (s) => s.replace("elseif Trusted.installedMovementRebase(coords, legacyNcNative('GetGameTimer', 0)) then", "elseif false then"),
+    (s) => s.replace(/elseif Trusted\.installedMovementRebase\([\s\S]*?\) then/, "elseif false then"),
   ],
-  ["no radius", "stampFns", (s) => s.replace("if dx * dx + dy * dy > Trusted.INSTALLED_MOVEMENT_RADIUS * Trusted.INSTALLED_MOVEMENT_RADIUS then", "if false then")],
-  ["no age limit", "stampFns", (s) => s.replace("> Trusted.INSTALLED_MOVEMENT_REBASE_MS then return false end", "> 1e12 then return false end")],
-  ["stamp reused", "stampFns", (s) => s.replace("or stamp.used or", "or")],
+  ["no radius", "stampFns", (s) => s.replace("dx * dx + dy * dy <= radiusSquared", "true")],
+  ["no age limit", "stampFns", (s) => s.replace("> Trusted.INSTALLED_MOVEMENT_REBASE_MS", "> 1e12")],
+  ["stamp reused", "stampFns", (s) => s.replace("stamp[lane] = true", "")],
+  ["same position accepted", "stampFns", (s) => s.replace("(not stamp.server or (previous and #(coords - previous) > 5.0))", "true")],
+  ["forged server origin", "rebaseHandler", (s) => s.replace("not isAuthoritativeServerEvent('movement-rebase') or ", "")],
+  ["replayed server event accepted", "rebaseHandler", (s) => s.replace("sequence <= (trustedSessionState.movementRebaseSequence or 0) or ", "")],
+  ["unbounded V13/V14 settle", "variantSettle", (s) => s.replace(">= 3000", ">= 30000")],
+  ["settle keeps the stale reset position", "variantSettle", (s) => s.replace("            state.safeCoords = nil\n", "")],
+  ["the call site ignores the settle", "variantSite", (s) => s.replace("if universalTeleportSettling(ped, coords, now, height) then", "if false then")],
+  ["a respawned ped uses an old hint", "stampFns", (s) => s.replace("and stamp.ped == ped then", "then")],
 ];
 let caught = 0;
 for (const [name, key, mutate] of mutations) {

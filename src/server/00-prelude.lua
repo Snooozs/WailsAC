@@ -1647,7 +1647,7 @@ function WailsSessionSecurityPrivate.hasInstalledPersistentDetection(target, det
     end
     return false
 end
-function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detectionType) LPH_ATTRIBUTES(PRESET(FAST))
+function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detectionType, reason) LPH_ATTRIBUTES(PRESET(FAST))
     if WailsSessionSecurityPrivate.hasInstalledPersistentDetection(target, detectionType) then
         return true
     end
@@ -1672,22 +1672,24 @@ function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detecti
         end
     end
     local windows = WailsSessionSecurityPrivate.clientReportActionWindows[target]
-    if type(windows) ~= 'table' then return false end
-    local now = GetGameTimer()
-    local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
-    for action in pairs(categories) do
-        local window = windows[action]
-        if type(window) == 'table'
-            and window.connectionEpoch == epoch
-            and type(window.expiresAt) == 'number'
-        then
-            if not WailsSessionSecurityPrivate.timerReached(now, window.expiresAt) then
-                return true
+    if type(windows) == 'table' then
+        local now = GetGameTimer()
+        local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
+        for action in pairs(categories) do
+            local window = windows[action]
+            if type(window) == 'table'
+                and window.connectionEpoch == epoch
+                and type(window.expiresAt) == 'number'
+            then
+                if not WailsSessionSecurityPrivate.timerReached(now, window.expiresAt) then
+                    return true
+                end
+                windows[action] = nil
             end
-            windows[action] = nil
         end
     end
-    return false
+    return detectionType == 'AntiTeleportInVehicle' and type(reason) == 'string'
+        and WailsSessionSecurityPrivate.consumeVehicleReportWitness(target, detectionType, reason)
 end
 WailsSessionSecurityPrivate.allowedPedModelCache = { policy = nil, set = {} }
 function WailsSessionSecurityPrivate.isAllowedPedModel(hash)
@@ -1759,12 +1761,30 @@ end
 function WailsSessionSecurityPrivate.movementWitnessDestination(detail)
     if type(detail) ~= 'table' then return nil end
     local x, y, z = tonumber(detail.x), tonumber(detail.y), tonumber(detail.z)
+    if not x or not y or not z then return nil end
     for _, value in ipairs({ x, y, z }) do
-        if not value or value ~= value or value < -50000 or value > 50000 then return nil end
+        if value ~= value or value < -50000 or value > 50000 then return nil end
     end
     return { x = x, y = y, z = z }
 end
-function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource, detail)
+WailsSessionSecurityPrivate.movementRebaseSequence = 0
+function WailsSessionSecurityPrivate.pushMovementRebase(target, detail)
+    local P = WailsSessionSecurityPrivate
+    local token = sessionTokens[target]
+    local destination = token and P.movementWitnessDestination(detail)
+    if not destination then return false end
+    local pedOk, ped = trustedPcall(GetPlayerPed, target)
+    if not pedOk or type(ped) ~= 'number' or ped == 0 then return false end
+    local netOk, netId = trustedPcall(NetworkGetNetworkIdFromEntity, ped)
+    if not netOk or type(netId) ~= 'number' or netId ~= math.floor(netId) or netId < 1 or netId > 65535 then
+        return false
+    end
+    P.movementRebaseSequence = P.movementRebaseSequence + 1
+    TriggerClientEvent('wails:movement-rebase', target, token, P.movementRebaseSequence,
+        netId, destination.x, destination.y, destination.z)
+    return true
+end
+function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource, detail, nativeName)
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
     if epoch == nil then return false end
     local destination = WailsSessionSecurityPrivate.movementWitnessDestination(detail)
@@ -1787,6 +1807,14 @@ function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originR
     state.recordedAt = now
     destination.at = now
     local destinations = state.destinations or {}
+    destination.resource = originResource
+    destination.nativeName = nativeName
+    local vehicleNetId = detail.vehicleNetId
+    if type(vehicleNetId) == 'number' and vehicleNetId == math.floor(vehicleNetId)
+        and vehicleNetId >= 1 and vehicleNetId <= 65535
+    then
+        destination.vehicleNetId = vehicleNetId
+    end
     destinations[#destinations + 1] = destination
     while #destinations > WailsSessionSecurityPrivate.clientMovementWitnessDestinations do
         table.remove(destinations, 1)
@@ -1821,6 +1849,51 @@ function WailsSessionSecurityPrivate.clientMovementWitnessRecent(target, withinM
         return false
     end
     return type(state.resource) ~= 'string' or P.isInstalledIntegrationResource(state.resource)
+end
+function WailsSessionSecurityPrivate.consumeVehicleReportWitness(target, detectionType, reason)
+    if detectionType ~= 'AntiTeleportInVehicle' then return false end
+    local entry = reason:find('(V66)', 1, true) ~= nil
+    if not entry and not reason:find('(V125)', 1, true) then return false end
+    local P = WailsSessionSecurityPrivate
+    local state = P.clientMovementWitnesses[target]
+    local now = GetGameTimer()
+    if not state or state.connectionEpoch ~= P.connectionEpochs[target] or type(state.destinations) ~= 'table' then
+        return false
+    end
+    local spent = state.vehicleReportsSpent or 0
+    if state.vehicleWindowStartedAt == nil
+        or P.timerElapsed(now, state.vehicleWindowStartedAt) >= P.clientMovementWitnessWindowMs
+    then
+        spent = 0
+    end
+    if spent >= P.clientMovementWitnessBudget then return false end
+    local pedOk, ped = trustedPcall(GetPlayerPed, target)
+    if not pedOk or type(ped) ~= 'number' or ped == 0 then return false end
+    local vehicleOk, vehicle = trustedPcall(GetVehiclePedIsIn, ped, false)
+    if not vehicleOk or type(vehicle) ~= 'number' or vehicle == 0 then return false end
+    local netOk, netId = trustedPcall(NetworkGetNetworkIdFromEntity, vehicle)
+    local posOk, position = trustedPcall(GetEntityCoords, vehicle)
+    if not netOk or not posOk or position == nil then return false end
+    for index = #state.destinations, 1, -1 do
+        local destination = state.destinations[index]
+        local nativeName = destination.nativeName
+        local matchingNative = entry and (nativeName == 'TaskWarpPedIntoVehicle' or nativeName == 'SetPedIntoVehicle')
+            or not entry and (nativeName == 'SetEntityCoords' or nativeName == 'SetEntityCoordsNoOffset'
+                or nativeName == 'SetPedCoordsKeepVehicle')
+        if matchingNative and destination.vehicleNetId ~= nil and destination.vehicleNetId == netId
+            and not destination.vehicleReportUsed and P.timerElapsed(now, destination.at) < P.clientMovementWitnessTtlMs
+            and P.isInstalledIntegrationResource(destination.resource)
+        then
+            local dx, dy = destination.x - position.x, destination.y - position.y
+            if dx * dx + dy * dy <= P.clientMovementWitnessRadius * P.clientMovementWitnessRadius then
+                destination.vehicleReportUsed = true
+                if spent == 0 then state.vehicleWindowStartedAt = now end
+                state.vehicleReportsSpent = spent + 1
+                return true
+            end
+        end
+    end
+    return false
 end
 WailsSessionSecurityPrivate.clientSprintWitnesses = {}
 function WailsSessionSecurityPrivate.recordClientSprintWitness(target, originResource)
@@ -2600,10 +2673,24 @@ function WailsSessionSecurityPrivate.handleTxAdminMenuAction(target, action, all
         state.mode = data ~= 'none' and data or nil
         logPlayerDev(target, ('txAdmin player mode %s -> %s'):format(tostring(previous or 'none'), data))
     elseif action == 'teleportCoords' or action == 'teleportWaypoint' or action == 'teleportPlayer' then
-        P.txAdminWindow(target, 'movement', limits.teleportMs)
+        -- teleportWaypoint logs the ped 250 ms after the request, before the faded jump: not a destination.
+        if P.txAdminWindow(target, 'movement', limits.teleportMs) and P.ENFORCE_TXADMIN_BRIDGE == true
+            and action ~= 'teleportWaypoint'
+        then
+            P.pushMovementRebase(target, data)
+        end
     elseif action == 'summonPlayer' then
         if P.txAdminWindow(data, 'movement', limits.teleportMs) then
             pcall(P.noteScriptAction, data, 'txadmin', 'monitor', 'summoned', target, 'allowed')
+            if P.ENFORCE_TXADMIN_BRIDGE == true then
+                local pedOk, ped = trustedPcall(GetPlayerPed, target)
+                if pedOk and type(ped) == 'number' and ped ~= 0 then
+                    local coordsOk, coords = trustedPcall(GetEntityCoords, ped)
+                    if coordsOk and coords then
+                        P.pushMovementRebase(tonumber(data), { x = coords.x, y = coords.y, z = coords.z })
+                    end
+                end
+            end
         end
     elseif action == 'healSelf' then
         P.txAdminWindow(target, 'protection', limits.healMs)
@@ -2693,6 +2780,7 @@ function WailsSessionSecurityPrivate.noteClientHolder(src, body)
     local epoch = P.connectionEpochs[src]
     if epoch == nil or type(body) ~= 'table' then return false end
     local resource, group, active, netId = body.resource, body.group, body.active, body.netId
+    local pedNetId = body.pedNetId
     local category = type(group) == 'string' and P.clientHolderGroups[group] or nil
     if type(resource) ~= 'string' or #resource < 1 or #resource > 64 or resource:find('[^%w_.%-]')
         or category == nil or type(active) ~= 'boolean'
@@ -2706,6 +2794,11 @@ function WailsSessionSecurityPrivate.noteClientHolder(src, body)
     else
         netId = 0
     end
+    if pedNetId ~= nil and ((group ~= 'invincible' and group ~= 'undamageable')
+        or type(pedNetId) ~= 'number' or pedNetId ~= math.floor(pedNetId) or pedNetId < 1 or pedNetId > 65535)
+    then
+        return false
+    end
     local now = GetGameTimer()
     local mirror = P.clientHolderMirror[src]
     if type(mirror) ~= 'table' or mirror.connectionEpoch ~= epoch then
@@ -2713,6 +2806,7 @@ function WailsSessionSecurityPrivate.noteClientHolder(src, body)
         P.clientHolderMirror[src] = mirror
     end
     local key = resource .. '\0' .. group .. '\0' .. ('%.0f'):format(netId)
+    if pedNetId ~= nil then key = key .. '\0' .. ('%.0f'):format(pedNetId) end
     local entry = mirror.holders[key]
     if not active then
         if entry ~= nil and entry.releasedAt == nil then
@@ -2739,7 +2833,7 @@ function WailsSessionSecurityPrivate.noteClientHolder(src, body)
                 return false
             end
         end
-        entry = { resource = resource, group = group, netId = netId }
+        entry = { resource = resource, group = group, netId = netId, pedNetId = pedNetId }
         mirror.holders[key] = entry
         mirror.count = mirror.count + 1
     end
@@ -2755,34 +2849,52 @@ end
 function WailsSessionSecurityPrivate.clientHolderExcuses(target, laneName, now, netId) LPH_ATTRIBUTES(PRESET(FAST))
     local P = WailsSessionSecurityPrivate
     local mirror = P.clientHolderMirror[target]
-    if mirror == nil then return false end
+    if mirror == nil then return false, 'no-mirror' end
     if mirror.connectionEpoch ~= P.connectionEpochs[target] then
         P.clientHolderMirror[target] = nil
-        return false
+        return false, 'stale-connection'
     end
     local lane = P.clientHolderLanes[laneName]
-    if lane == nil then return false end
+    if lane == nil then return false, 'unknown-lane' end
     now = now or GetGameTimer()
-    local held = nil
+    local held, currentPedNetId, rejection = nil, nil, 'no-matching-holder'
     for key, entry in pairs(mirror.holders) do
         if not P.clientHolderLive(entry, now) then
             mirror.holders[key] = nil
             mirror.count = mirror.count - 1
+            if lane.groups[entry.group] == true then rejection = 'expired-holder' end
         elseif held == nil and lane.groups[entry.group] == true
             and (lane.vehicle ~= true or entry.netId == netId)
-            and P.isInstalledIntegrationResource(entry.resource)
         then
-            held = entry
+            if entry.pedNetId ~= nil and currentPedNetId == nil then
+                local pedOk, ped = pcall(GetPlayerPed, target)
+                local netOk, current = false, nil
+                if pedOk and type(ped) == 'number' and ped ~= 0 then
+                    netOk, current = pcall(NetworkGetNetworkIdFromEntity, ped)
+                end
+                currentPedNetId = netOk and current or false
+            end
+            if entry.pedNetId ~= nil and entry.pedNetId ~= currentPedNetId then
+                rejection = 'ped-changed-or-unreadable'
+            elseif not P.isInstalledIntegrationResource(entry.resource) then
+                rejection = 'resource-unavailable'
+            else
+                held = entry
+            end
         end
     end
-    if held == nil then return false end
+    if held == nil then return false, rejection end
     if lane.quietHands == true then
         local incidents = P.cheatIncidents[target]
         if type(incidents) == 'table' then
             local quietMs = P.clientHolderLimits.quietHandsMs
             for index = 1, #incidents do
                 local incident = incidents[index]
-                if incident.victim ~= nil and P.timerElapsed(now, incident.at) <= quietMs then return false end
+                if incident.victim ~= nil and P.timerElapsed(now, incident.at) <= quietMs
+                    and (laneName ~= 'replicated-invincible' or incident.cancelledDamage ~= true)
+                then
+                    return false, 'recent-outgoing-incident'
+                end
             end
         end
     end
@@ -2791,7 +2903,7 @@ function WailsSessionSecurityPrivate.clientHolderExcuses(target, laneName, now, 
         if weaponOk and type(weapon) == 'number' and weapon % 4294967296 ~= 0
             and weapon % 4294967296 ~= P.unarmedWeaponHash
         then
-            return false
+            return false, 'armed'
         end
     end
     if P.ENFORCE_HOLDER_MIRROR ~= true then
@@ -2801,7 +2913,7 @@ function WailsSessionSecurityPrivate.clientHolderExcuses(target, laneName, now, 
                 laneName, held.group, held.resource
             ))
         end
-        return false
+        return false, 'mirror-not-enforced'
     end
     return true
 end

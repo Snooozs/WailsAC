@@ -193,6 +193,8 @@ Trusted = {
     Citizen = { Wait = function() idleWaits = idleWaits + 1 end },
     GAMEPLAY_SLOTS = { noClipV1V15 = 285 },
     newSlotClock = function() return { cycle = function() return 2000 end } end,
+    INSTALLED_MOVEMENT_RADIUS = 12.0,
+    installedMovementRebase = function() return false end,
 }
 function trustedBanPlayer(kind, reason) bans[#bans + 1] = { kind = kind, reason = reason } end
 function isDetectionEnabled(name) return enabled[name] == true end

@@ -591,6 +591,58 @@ enabledSet.AntiReplicatedPlayerFlags = true
 holderLanes['replicated-invincible'] = true
 tickFor(12000)
 check('an invincibility holder never exempts a damage modifier', #bans, 1)
+stateWorld({ weaponModifier = 12.0, health = 100 })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(12000)
+check('V183 never judges a dead ped with a stale modifier', #bans, 0)
+stateWorld({ weaponModifier = 12.0 })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(4000)
+player(1, 102, { meleeModifier = 12.0 })
+for _ = 1, 4 do
+    clock = clock + 1000
+    judgeReplicatedPlayerState(1, 102, clock)
+end
+check('a new ped cannot inherit the previous ped confirmation', #bans, 0)
+for _ = 1, 3 do
+    clock = clock + 1000
+    judgeReplicatedPlayerState(1, 102, clock)
+end
+check('a sustained melee boost on the new ped still reaches V183', bans[1] and bans[1].reason:find('(V183)', 1, true) ~= nil, true)
+stateWorld({ invincible = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+devLogs, DEV = {}, true
+tickFor(7000)
+check('unexplained replicated invincibility reaches V181', bans[1] and bans[1].reason:find('(V181)', 1, true) ~= nil, true)
+check('V181 logs its verdict-time evidence', devLogs[1] and devLogs[1]:find('V181: invincible=true sceneHeld=false holder=', 1, true) ~= nil, true)
+DEV = false
+stateWorld({ superJump = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+devLogs, DEV = {}, true
+tickFor(4000)
+player(1, 102, { superJump = true })
+for _ = 1, 4 do
+    clock = clock + 1000
+    judgeReplicatedPlayerState(1, 102, clock)
+end
+check('V182 on a new ped starts a new confirmation', #bans, 0)
+for _ = 1, 3 do
+    clock = clock + 1000
+    judgeReplicatedPlayerState(1, 102, clock)
+end
+check('V182 bans once the new ped holds it for the span', bans[1] and bans[1].reason:find('(V182)', 1, true) ~= nil, true)
+check('V182 logs its verdict-time evidence', devLogs[1] and devLogs[1]:find('V182: superJump=true holder=', 1, true) ~= nil, true)
+stateWorld({ weaponModifier = 2.0, meleeModifier = 9.0 })
+enabledSet.AntiReplicatedPlayerFlags = true
+devLogs = {}
+tickFor(7000)
+check('a melee boost alone reaches V183', bans[1] and bans[1].reason:find('(V183)', 1, true) ~= nil, true)
+check('V183 logs both modifiers', devLogs[1] and devLogs[1]:find('V183: weaponModifier=2.0 meleeModifier=9.0 holder=', 1, true) ~= nil, true)
+stateWorld({ weaponModifier = math.huge })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(12000)
+check('an infinite modifier read is never a verdict', #bans, 0)
+DEV = false
 -- Login / character-creator stage: frozen and invisible and invincible is not judged ...
 stateWorld({ invincible = true, frozen = true, visible = false })
 enabledSet.AntiReplicatedPlayerFlags = true
@@ -4415,4 +4467,18 @@ if (status !== lua.LUA_OK) {
 }
 const caseCount = lua.lua_tonumber(L, -1);
 assert.ok(caseCount >= 50, `expected at least 50 cases, ran ${caseCount}`);
+for (const [label, original, mutated] of [
+  ["V183 can judge dead peds", "local unexplained = alive and signal", "local unexplained = signal"],
+  ["a switched ped inherits a confirmation", "if state.subject ~= subject then", "if false then"],
+  ["an infinite weapon modifier is a verdict", "weapon > lane.damageModifierCeiling and weapon < math.huge", "weapon > lane.damageModifierCeiling"],
+  ["the melee modifier is not read", "(melee ~= nil and melee > lane.damageModifierCeiling and melee < math.huge)", "false"],
+]) {
+  assert.ok(program.includes(original), `replicated-state mutation anchor missing: ${label}`);
+  const vm = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(vm);
+  const changed = program.replace(original, mutated);
+  assert.equal(lauxlib.luaL_loadstring(vm, to_luastring(changed)), lua.LUA_OK);
+  assert.notEqual(lua.lua_pcall(vm, 0, 0, 0), lua.LUA_OK, `replicated-state mutation survived: ${label}`);
+  lua.lua_close(vm);
+}
 console.log(`Server replicated-state and foreign-entity lanes (real Lua VM): PASS (${caseCount} cases)`);

@@ -95,7 +95,7 @@ const hotServer = [
   "local function judgeReplicatedPlayerState(src, ped, now) LPH_ATTRIBUTES(PRESET(FAST))",
   "local function sanitizeClientLiveState(data, src) LPH_ATTRIBUTES(PRESET(FAST))",
   "function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now) LPH_ATTRIBUTES(PRESET(FAST))",
-  "function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now, spanMs) LPH_ATTRIBUTES(PRESET(FAST))",
+  "function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now, spanMs, subject) LPH_ATTRIBUTES(PRESET(FAST))",
   "function WailsSessionSecurityPrivate.observeHeldWeaponClaim(src, serverHeld, serverChangedAt, now) LPH_ATTRIBUTES(PRESET(FAST))",
 ];
 for (const head of hotServer) assert.equal(server.split(head).length - 1, 1, `server hot function must carry PRESET(FAST): ${head}`);

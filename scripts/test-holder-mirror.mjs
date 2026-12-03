@@ -29,7 +29,9 @@ function serverProgram(server) {
   return String.raw`
 local clock = 500000
 function GetGameTimer() return clock end
-function GetPlayerPed(id) return 1000 + id end
+local pedOverride
+function GetPlayerPed(id) return pedOverride or 1000 + id end
+function NetworkGetNetworkIdFromEntity(ped) return ped + 500 end
 local weapons, weaponThrows = {}, false
 function GetSelectedPedWeapon(ped)
     if weaponThrows then error('unreadable') end
@@ -63,8 +65,8 @@ local function check(label, actual, expected)
         error(label .. ': expected ' .. tostring(expected) .. ', got ' .. tostring(actual), 2)
     end
 end
-local function note(src, resource, group, active, netId)
-    return P.noteClientHolder(src, { resource = resource, group = group, active = active, netId = netId })
+local function note(src, resource, group, active, netId, pedNetId)
+    return P.noteClientHolder(src, { resource = resource, group = group, active = active, netId = netId, pedNetId = pedNetId })
 end
 local function excuses(src, lane, netId) return P.clientHolderExcuses(src, lane, nil, netId) end
 local function devLogged(fragment)
@@ -191,12 +193,25 @@ note(5, 'esx_ambulancejob', 'invincible', true, 42)
 check('a ped holder ignores a net id', excuses(5, 'replicated-invincible'), true)
 check('a ped holder is no vehicle excuse', excuses(5, 'vehicle-godmode', 0), false)
 
+reset()
+check('a scoped holder identifies the current ped', note(5, 'qb_spawn', 'invincible', true, nil, 1505), true)
+check('current ped is excused', excuses(5, 'replicated-invincible'), true)
+pedOverride = 1120
+check('old ped never excuses a new ped', excuses(5, 'replicated-invincible'), false)
+note(5, 'qb_spawn', 'invincible', true)
+check('player-wide flag still covers the new ped', excuses(5, 'replicated-invincible'), true)
+check('a vehicle holder cannot carry a ped id', note(5, 'qb_spawn', 'vehicle-invincible', true, 55, 1505), false)
+pedOverride = nil
+
 -- Invincibility is never an excuse for somebody who is hitting players.
 reset()
 note(5, 'esx_ambulancejob', 'invincible', true)
 P.cheatIncidents[5] = { { at = clock - 5000, victim = 7 } }
 check('recent hit: V181 judges', excuses(5, 'replicated-invincible'), false)
 check('recent hit: V289 judges', excuses(5, 'invincible-v2'), false)
+P.cheatIncidents[5][1].cancelledDamage = true
+check('already canceled weapon damage does not veto V181 holder', excuses(5, 'replicated-invincible'), true)
+check('the V289 incident policy stays strict', excuses(5, 'invincible-v2'), false)
 P.cheatIncidents[5] = { { at = clock - 10000, victim = 7 } }
 check('hit at the window edge still counts', excuses(5, 'replicated-invincible'), false)
 P.cheatIncidents[5] = { { at = clock - 10001, victim = 7 } }
@@ -305,7 +320,7 @@ local trustedSessionState = {
     installedProtectionHolders = {}, installedStateHolders = {}, installedCameras = {}, installedEventBridges = {},
 }
 local Trusted = {
-    pairs = pairs, next = next, type = type, pcall = pcall, string = string,
+    pairs = pairs, next = next, type = type, pcall = pcall, string = string, math = math,
     devLog = function(message) devLogs[#devLogs + 1] = message end,
     Citizen = { Wait = function(ms) waits[#waits + 1] = ms coroutine.yield() end },
     GetInstalledRenderingCamera = function(handle) return managedCameras[handle] end,
@@ -323,7 +338,7 @@ local function privatePinnedNative(name) return pinned[name] end
 local function secureSend(kind, payload, priority)
     if sendResult ~= true then return sendResult end
     sent[#sent + 1] = { kind = kind, priority = priority, resource = payload.resource, group = payload.group,
-        active = payload.active, netId = payload.netId, at = clock }
+        active = payload.active, netId = payload.netId, pedNetId = payload.pedNetId, at = clock }
     return true
 end
 local threadRuntime = { create = function(fn) threadBody = fn end }
@@ -390,9 +405,11 @@ check('nothing after the release', #sent, 3)
 
 -- A holder bound to an old ped is not this ped's state.
 reset()
+netIds[100], netIds[101] = 900, 901
 protection['qb_spawn\0undamageable'] = { group = 'undamageable', resource = 'qb_spawn', ped = 100 }
 tick()
 check('ped-bound holder sent', #sent, 1)
+check('ped scope reaches the mirror', sent[1].pedNetId, 900)
 ped = 101
 tick()
 check('ped change releases it', sent[2] and sent[2].active, false)
@@ -617,10 +634,10 @@ const serverMutations = [
     "    if not P.isInstalledIntegrationResource(resource) then\n        pcall(P.noteScriptAction, src, 'client-holder', resource, group, category, 'not-integrated')\n        return false\n    end\n",
     ""],
   ["a stopped resource keeps excusing",
-    "            and (lane.vehicle ~= true or entry.netId == netId)\n            and P.isInstalledIntegrationResource(entry.resource)\n",
-    "            and (lane.vehicle ~= true or entry.netId == netId)\n"],
+    "            elseif not P.isInstalledIntegrationResource(entry.resource) then",
+    "            elseif false then"],
   ["a mirror survives a reconnect",
-    "    if mirror.connectionEpoch ~= P.connectionEpochs[target] then\n        P.clientHolderMirror[target] = nil\n        return false\n    end\n    local lane",
+    "    if mirror.connectionEpoch ~= P.connectionEpochs[target] then\n        P.clientHolderMirror[target] = nil\n        return false, 'stale-connection'\n    end\n    local lane",
     "    local lane"],
   ["an entry never expires",
     "    return P.timerElapsed(now, entry.seenAt) <= limits.ttlMs",
@@ -635,13 +652,19 @@ const serverMutations = [
     "            and (lane.vehicle ~= true or entry.netId == netId)\n",
     ""],
   ["invincibility excuses a player who is hitting others",
-    "                if incident.victim ~= nil and P.timerElapsed(now, incident.at) <= quietMs then return false end",
-    "                if false then return false end"],
+    "                if incident.victim ~= nil and P.timerElapsed(now, incident.at) <= quietMs",
+    "                if false"],
   ["an incident without a victim counts as a hit",
-    "                if incident.victim ~= nil and P.timerElapsed(now, incident.at) <= quietMs then return false end",
-    "                if P.timerElapsed(now, incident.at) <= quietMs then return false end"],
+    "                if incident.victim ~= nil and P.timerElapsed(now, incident.at) <= quietMs",
+    "                if P.timerElapsed(now, incident.at) <= quietMs"],
+  ["a ped-bound holder survives replacement of the ped",
+    "            if entry.pedNetId ~= nil and entry.pedNetId ~= currentPedNetId then",
+    "            if false then"],
+  ["an already canceled hit removes the V181 holder",
+    "                    and (laneName ~= 'replicated-invincible' or incident.cancelledDamage ~= true)",
+    ""],
   ["a hidden ped with a weapon is excused",
-    "        if weaponOk and type(weapon) == 'number' and weapon % 4294967296 ~= 0\n            and weapon % 4294967296 ~= P.unarmedWeaponHash\n        then\n            return false\n        end\n",
+    "        if weaponOk and type(weapon) == 'number' and weapon % 4294967296 ~= 0\n            and weapon % 4294967296 ~= P.unarmedWeaponHash\n        then\n            return false, 'armed'\n        end\n",
     ""],
   ["the switch is ignored",
     "    if P.ENFORCE_HOLDER_MIRROR ~= true then",
@@ -777,7 +800,8 @@ for (const match of lanesBlock.matchAll(/groups = \{([^}]*)\}/g)) {
 
 // The lanes ask by a name that exists, and only from their own judging code.
 const outside = shippedServer.replace(serverBlock, "");
-const queried = [...outside.matchAll(/clientHolderExcuses\(\s*\w+, '([a-z0-9-]+)'/g)].map((m) => m[1]);
+const queried = [...outside.matchAll(/clientHolderExcuses\(\s*\w+, '([a-z0-9-]+)'|judgeFlag\('([a-z0-9-]+)'/g)]
+  .map((m) => m[1] ?? m[2]);
 for (const lane of ["replicated-invincible", "replicated-superjump", "replicated-damage-modifier", "replicated-freecam", "replicated-invisible", "invincible-v2", "vehicle-godmode"]) {
   assert.ok(queried.includes(lane), `no lane asks for ${lane}`);
 }

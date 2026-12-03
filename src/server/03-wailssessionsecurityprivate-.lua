@@ -1058,7 +1058,7 @@ function WailsSessionSecurityPrivate.victimSampleNearest(history, at)
     return best, gap
 end
 
-function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, victim, at)
+function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, victim, at, cancelledDamage)
     attacker = tonumber(attacker)
     if not attacker then return end
     local cfg = WailsSessionSecurityPrivate.victimRestore
@@ -1068,7 +1068,9 @@ function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, vic
         WailsSessionSecurityPrivate.cheatIncidents[attacker] = list
     end
     if #list >= cfg.incidentLimit then table.remove(list, 1) end
-    list[#list + 1] = { at = tonumber(at) or GetGameTimer(), pos = position, victim = tonumber(victim) }
+    list[#list + 1] = {
+        at = tonumber(at) or GetGameTimer(), pos = position, victim = tonumber(victim), cancelledDamage = cancelledDamage,
+    }
 end
 
 function WailsSessionSecurityPrivate.entityPosition(entity)
@@ -1334,6 +1336,9 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             tostring(detectionType),
             WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
         ))
+        if detectionType == 'AntiReplicatedPlayerFlags' then
+            pcall(WailsSessionSecurityPrivate.describeBanScene, src, detectionType, reason)
+        end
         pcall(WailsSessionSecurityPrivate.logBanScriptContext, src, detectionType)
         if type(onDurable) == 'function' then
             local callbackOk, callbackError = pcall(onDurable, { kickOnly = true })
@@ -1404,7 +1409,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         if type(from) ~= 'number' then return 'n/a' end
         return ('%dms'):format(((to or GetGameTimer()) - from) % 4294967296)
     end
-    pcall(WailsSessionSecurityPrivate.describeBanScene, src, detectionType)
+    pcall(WailsSessionSecurityPrivate.describeBanScene, src, detectionType, reason)
     pcall(WailsSessionSecurityPrivate.logBanScriptContext, src, detectionType)
     pushPlayerDevLog(src, 'warn', ('ban pipeline started: detectionType=%s'):format(tostring(detectionType)))
     flushPlayerDevLogBuffer(playerLicense)
@@ -2520,7 +2525,7 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         return true
     end
     if not alwaysOnReport
-        and WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detectionType)
+        and WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detectionType, reason)
     then
         acknowledgeDurableDetectionReport(src, reportId, detectionType, reasonText, reportRevision)
         return true

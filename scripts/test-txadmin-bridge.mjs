@@ -43,6 +43,7 @@ function GetPlayers()
 end
 local pedHidden = {}
 function GetPlayerPed(id) return 1000 + id end
+function GetEntityCoords(ped) return { x = ped, y = 20, z = 30 } end
 function IsEntityVisible(ped) return not pedHidden[ped] end
 local playerVehicle, vehicleModels = {}, {}
 function GetVehiclePedIsIn(ped) return playerVehicle[ped - 1000] or 0 end
@@ -62,7 +63,7 @@ end
 local function fire(name, ...)
     for _, fn in ipairs(registered[name] or {}) do fn(...) end
 end
-local devLogs, panelLogs = {}, {}
+local devLogs, panelLogs, rebases = {}, {}, {}
 local function logPlayerDev(src, message) devLogs[#devLogs + 1] = { src = src, message = message } end
 local intents, grantCalls = 0, 0
 
@@ -82,6 +83,7 @@ ${persistentRules}
 local P = WailsSessionSecurityPrivate
 P.isInstalledIntegrationResource = function() return true end
 P.pushActionGrant = function() return true end
+P.pushMovementRebase = function(target, detail) rebases[#rebases + 1] = { target = target, detail = detail } end
 P.recordInstalledEntityIntent = function() intents = intents + 1 return true end
 P.emitPanelLog = function(severity, category, message)
     panelLogs[#panelLogs + 1] = { severity = severity, category = category, message = message }
@@ -121,7 +123,7 @@ local function reset()
     P.installedPersistentStates = {}
     P.connectionEpochs = { [5] = 1, [7] = 1, [9] = 1 }
     P.ENFORCE_TXADMIN_BRIDGE = true
-    devLogs, panelLogs = {}, {}
+    devLogs, panelLogs, rebases = {}, {}, {}
     intents, grantCalls = 0, 0
     invoking = 'monitor'
     resourceStates.monitor = 'started'
@@ -240,6 +242,12 @@ for _, action in ipairs({ 'teleportCoords', 'teleportWaypoint', 'teleportPlayer'
     reset()
     menu(5, action, true, { x = 1, y = 2, z = 3 })
     check(action .. ' movement', grant(5, 'movement'), true)
+    if action == 'teleportWaypoint' then
+        check('the waypoint position is logged before the jump, no rebase', #rebases, 0)
+    else
+        check(action .. ' rebase recipient', rebases[1] and rebases[1].target, 5)
+        check(action .. ' rebase destination', rebases[1] and rebases[1].detail.x, 1)
+    end
     check(action .. ' Teleport window', window(5, 'Teleport'), true)
     check(action .. ' not protection', grant(5, 'protection'), false)
     clock = clock + 7900
@@ -249,6 +257,7 @@ for _, action in ipairs({ 'teleportCoords', 'teleportWaypoint', 'teleportPlayer'
     reset()
     menu(5, action, false, { x = 1, y = 2, z = 3 })
     check(action .. ' denied', grant(5, 'movement'), false)
+    check(action .. ' denied without rebase', #rebases, 0)
 end
 
 -- 8. bring excuses the brought player, not the admin
@@ -256,6 +265,8 @@ reset()
 menu(5, 'summonPlayer', true, 7)
 check('summoned player movement', grant(7, 'movement'), true)
 check('summoning admin not excused', grant(5, 'movement'), false)
+check('rebase is sent to the summoned player', rebases[1] and rebases[1].target, 7)
+check('summon uses the admin ped position', rebases[1] and rebases[1].detail.x, 1005)
 check('summon is on the target trail', trailSize(7), 1)
 menu(5, 'summonPlayer', true, 404)
 check('summon of an unknown player', P.txAdminStates[404], nil)
@@ -576,6 +587,8 @@ assert.equal(noClipRow.withTxAdmin, 1);
 assert.match(formatBanContext(rows), /NoClip: [0-9]+ bans, [0-9]+ with script context/);
 
 const mutations = [
+  ['the waypoint pre-jump position becomes a rebase', "\n            and action ~= 'teleportWaypoint'\n", "\n"],
+  ['summon rebase goes to the admin', "P.pushMovementRebase(tonumber(data), { x = coords.x", "P.pushMovementRebase(target, { x = coords.x"],
   ['freecam trail only for AntiFreeCam', "if detectionType == 'AntiFreeCam' and txStates[target] ~= nil", "if txStates[target] ~= nil"],
   ['freecam trail set on leaving noclip', "            P.txAdminFreeCamTrail(state, now)\n", "\n"],
   ['freecam trail expires', "    if P.timerReached(GetGameTimer(), state.freeCamUntil) then", "    if false then"],

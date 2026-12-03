@@ -937,7 +937,9 @@ nd)
         local hitOwner = hitIsPlayerPed and validPlayer(NetworkGetEntityOwner(hitEntity)) or nil
         local senderPedLive = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)
         if hitOwner and hitOwner ~= sender then
-            WailsSessionSecurityPrivate.recordCheatIncident(sender, nil, hitOwner)
+            local P = WailsSessionSecurityPrivate
+            local cancelledDamage = P.hitCancelledElsewhere and P.hitCancelledElsewhere(hitOwner, sender)
+            P.recordCheatIncident(sender, nil, hitOwner, nil, cancelledDamage)
             if data.willKill == true then
                 local victims = WailsSessionSecurityPrivate.deadPlayersByAttacker[sender]
                 if type(victims) ~= 'table' then

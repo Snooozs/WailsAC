@@ -331,7 +331,7 @@ AddEventHandler('wails:installedActionObservation', function(
     if type(action) ~= 'string' then return end
     pcall(WailsSessionSecurityPrivate.noteScriptAction, src, 'client', originResource, nativeName, action, 'observed')
     if action == 'movement' then
-        WailsSessionSecurityPrivate.recordClientMovementWitness(src, originResource, detail)
+        WailsSessionSecurityPrivate.recordClientMovementWitness(src, originResource, detail, nativeName)
     elseif nativeName == 'SetRunSprintMultiplierForPlayer' or nativeName == 'SetSwimMultiplierForPlayer'
         or nativeName == 'SetPedMoveRateOverride'
     then
@@ -1650,7 +1650,7 @@ WailsSessionSecurityPrivate.telemetryClaimLimits = {
 }
 WailsSessionSecurityPrivate.nativeHookSpoofLimits = { minServerSpeed = 3.0, spanMs = 5000 }
 WailsSessionSecurityPrivate.telemetryClaimState = {}
-function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now, spanMs) LPH_ATTRIBUTES(PRESET(FAST))
+function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now, spanMs, subject) LPH_ATTRIBUTES(PRESET(FAST))
     local P = WailsSessionSecurityPrivate
     local limits = P.telemetryClaimLimits
     local epoch = P.connectionEpochs[src]
@@ -1663,6 +1663,10 @@ function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDif
     if type(state) ~= 'table' or state.connectionEpoch ~= epoch then
         state = { connectionEpoch = epoch }
         bySrc[kind] = state
+    end
+    if state.subject ~= subject then
+        state.subject = subject
+        state.mismatchSince = nil
     end
     if not isDifferent then
         state.mismatchSince = nil
@@ -1799,7 +1803,7 @@ local function handleSecureDetectionReport(src, body)
         return
     end
     if not alwaysOnReport
-        and WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detectionType)
+        and WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detectionType, reason)
     then
         acknowledgeDurableDetectionReport(src, reportId, detectionType, reason, reportRevision)
         return
@@ -2651,6 +2655,7 @@ exports('ObserveInstalledAction', function(nativeName, targetOrDetail, detail)
     ) then
         return false, 'delivery_failed'
     end
+    if action == 'movement' then WailsSessionSecurityPrivate.pushMovementRebase(targetId, detail) end
     return true
 end)
 

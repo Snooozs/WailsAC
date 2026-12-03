@@ -61,7 +61,7 @@ assert.doesNotMatch(
 
 // server.lua recognises some client reasons by their code; those have to stay in step with the client text and the table.
 const parsedFind = [...server.matchAll(/reason:find\('\(V(\d+)\)', 1, true\)/g)].map((match) => Number(match[1]));
-assert.deepEqual(parsedFind, [22, 129], "server.lua reads the ped and vehicle height-freeze codes");
+assert.deepEqual(parsedFind, [66, 125, 22, 129], "server.lua reads the vehicle warp and height-freeze codes");
 const parsedPatterns = new Set([...server.matchAll(/%\(V(\d+)%\)/g)].map((match) => Number(match[1])));
 assert.deepEqual(
   [...parsedPatterns].sort((a, b) => a - b),

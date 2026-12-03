@@ -105,7 +105,7 @@ const telemetryDivergenceBlock = extract(
   "telemetry divergence helper",
 );
 assert.match(telemetryDivergenceBlock, /freshMs = 4000,\s*spanMs = 8000,\s*rejudgeMs = 60000,/);
-assert.match(telemetryDivergenceBlock, /function WailsSessionSecurityPrivate\.observeTelemetryDivergence\(src, kind, isDifferent, now, spanMs\)/);
+assert.match(telemetryDivergenceBlock, /function WailsSessionSecurityPrivate\.observeTelemetryDivergence\(src, kind, isDifferent, now, spanMs, subject\)/);
 
 // Only one direction may ever ban per kind - the reverse looks like replication lag/ping and must
 // never be part of the comparison at all.

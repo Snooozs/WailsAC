@@ -1829,29 +1829,46 @@
         end
 
         if activeFor(src, 'AntiReplicatedPlayerFlags', now) then
+            local function judgeFlag(laneName, reason, signal, detection, first, second) LPH_ATTRIBUTES(PRESET(FAST))
+                local unexplained = alive and signal and not exempt(detection)
+                local holderReason
+                if unexplained then
+                    local held
+                    held, holderReason = P.clientHolderExcuses(src, laneName, now)
+                    unexplained = not held
+                end
+                if P.observeTelemetryDivergence(src, laneName, unexplained, now, lane.flagSpanMs, ped) then
+                    if DEV then
+                        local details
+                        if laneName == 'replicated-invincible' then
+                            details = ('invincible=%s sceneHeld=%s'):format(tostring(first), tostring(second))
+                        elseif laneName == 'replicated-superjump' then
+                            details = 'superJump=' .. tostring(first)
+                        else
+                            details = ('weaponModifier=%s meleeModifier=%s'):format(tostring(first), tostring(second))
+                        end
+                        logPlayerDev(src, ('replicated player flags %s: %s holder=%s'):format(
+                            reason:match('V%d+'), details, tostring(holderReason or 'unresolved')
+                        ))
+                    end
+                    ban(src, 'AntiReplicatedPlayerFlags', reason)
+                end
+            end
             local parked = serverLaneState.sceneHeld(ped, false)
             local invincible = alive and not parked and truthy(pcall(GetPlayerInvincible, src))
-                and not exempt('AntiInvincible')
-                and not P.clientHolderExcuses(src, 'replicated-invincible', now)
-            if P.observeTelemetryDivergence(src, 'replicated-invincible', invincible, now, lane.flagSpanMs) then
-                ban(src, 'AntiReplicatedPlayerFlags', 'Player tried to use replicated player flags (V181)')
-            end
-            local superJump = alive and truthy(pcall(IsPlayerUsingSuperJump, src)) and not exempt('AntiSuperJump')
-                and not P.clientHolderExcuses(src, 'replicated-superjump', now)
-            if P.observeTelemetryDivergence(src, 'replicated-superjump', superJump, now, lane.flagSpanMs) then
-                ban(src, 'AntiReplicatedPlayerFlags', 'Player tried to use replicated player flags (V182)')
-            end
+            judgeFlag('replicated-invincible', 'Player tried to use replicated player flags (V181)',
+                invincible, 'AntiInvincible', invincible, parked)
+            local superJump = alive and truthy(pcall(IsPlayerUsingSuperJump, src))
+            judgeFlag('replicated-superjump', 'Player tried to use replicated player flags (V182)',
+                superJump, 'AntiSuperJump', superJump)
             local weaponOk, weaponModifier = pcall(GetPlayerWeaponDamageModifier, src)
             local meleeOk, meleeModifier = pcall(GetPlayerMeleeWeaponDamageModifier, src)
-            local modifier = math.max(
-                weaponOk and tonumber(weaponModifier) or 1.0,
-                meleeOk and tonumber(meleeModifier) or 1.0
-            )
-            local boosted = modifier > lane.damageModifierCeiling and not exempt('AntiWeaponDamagesModifier')
-                and not P.clientHolderExcuses(src, 'replicated-damage-modifier', now)
-            if P.observeTelemetryDivergence(src, 'replicated-damage-modifier', boosted, now, lane.flagSpanMs) then
-                ban(src, 'AntiReplicatedPlayerFlags', 'Player tried to use replicated player flags (V183)')
-            end
+            local weapon = weaponOk and tonumber(weaponModifier) or nil
+            local melee = meleeOk and tonumber(meleeModifier) or nil
+            local boosted = (weapon ~= nil and weapon > lane.damageModifierCeiling and weapon < math.huge)
+                or (melee ~= nil and melee > lane.damageModifierCeiling and melee < math.huge)
+            judgeFlag('replicated-damage-modifier', 'Player tried to use replicated player flags (V183)',
+                boosted, 'AntiWeaponDamagesModifier', weapon, melee)
         end
 
         local freeCamOk, inFreeCam = pcall(IsPlayerInFreeCamMode, src)
@@ -2054,7 +2071,7 @@
         return modelOk and type(model) == 'number' and set[model % 4294967296] == true
     end
 
-    function WailsSessionSecurityPrivate.describeBanScene(src, detectionType)
+    function WailsSessionSecurityPrivate.describeBanScene(src, detectionType, reason)
         if not DEV then return end
         local ped = GetPlayerPed(src)
         if not ped or ped == 0 then return end
@@ -2080,13 +2097,16 @@
         local admittedAt = WailsSessionSecurityPrivate.admittedAt[src]
         local sinceAdmission = (nowOk and type(admittedAt) == 'number')
             and ('%dms'):format(WailsSessionSecurityPrivate.timerElapsed(now, admittedAt)) or '-'
-        logPlayerDev(src, ('scene at ban: type=%s frozen=%s visible=%s collisionOff=%s weapon=%s invincible=%s '
-            .. 'health=%s speed=%s bucket=%s freeCamDistance=%s weaponModifier=%s inVehicle=%s attachedTo=%s '
+        local code = type(reason) == 'string' and reason:match('%((V%d+)') or '-'
+        logPlayerDev(src, ('scene at ban: type=%s code=%s frozen=%s visible=%s collisionOff=%s weapon=%s invincible=%s '
+            .. 'superJump=%s health=%s speed=%s bucket=%s freeCamDistance=%s weaponModifier=%s meleeModifier=%s inVehicle=%s attachedTo=%s '
             .. 'sinceAdmission=%s'):format(
-            tostring(detectionType), read(IsEntityPositionFrozen, ped), read(IsEntityVisible, ped),
+            tostring(detectionType), code, read(IsEntityPositionFrozen, ped), read(IsEntityVisible, ped),
             read(GetEntityCollisionDisabled, ped), read(GetSelectedPedWeapon, ped), read(GetPlayerInvincible, src),
+            read(IsPlayerUsingSuperJump, src),
             read(GetEntityHealth, ped), read(GetEntitySpeed, ped), read(GetPlayerRoutingBucket, src), freeCamText,
-            read(GetPlayerWeaponDamageModifier, src), vehicleOk and tostring(vehicle ~= 0) or '?',
+            read(GetPlayerWeaponDamageModifier, src), read(GetPlayerMeleeWeaponDamageModifier, src),
+            vehicleOk and tostring(vehicle ~= 0) or '?',
             read(GetEntityAttachedTo, ped), sinceAdmission
         ))
     end

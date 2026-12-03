@@ -772,6 +772,7 @@ local function clientPlayer(player) return player == ownPlayer and player or nil
 local function vehicleTarget(vehicle) vehicleReads = vehicleReads + 1; return vehicle == ownVehicle and vehicle or nil end
 local function vehicleStateDetail(vehicle, value) return { entityNetId = vehicle + 1, value = value } end
 local hookArgument = {
+    startupFlags = { SetPlayerWeaponDamageModifier = true, SetPlayerMeleeWeaponDamageModifier = true },
     second = function(_, value) return value end,
     yes = function() return true end,
     toggle = function(_, value) return (value == true or value == 1) and 1 or 0 end,
@@ -934,8 +935,8 @@ let stateHookCases = 0;
       "if seen and seen.target == target and seen.value == value and now >= seen.at and now - seen.at < 1000 then",
       "if seen and seen.target == target and now >= seen.at and now - seen.at < 1000 then"],
     ["hooks run before Wails answers",
-      "if not target or not wailsRuntimeExportsReady then return nil end",
-      "if not target then return nil end"],
+      "if not wailsRuntimeExportsReady then return hookArgument.startupFlags[key] and target or nil end",
+      "if false then return nil end"],
     ["every fuel level is reported",
       "if not high and not fuelHigh then return nil end",
       ""],
@@ -1116,4 +1117,66 @@ for (const native of ["NetworkSetInSpectatorMode", "NetworkSetInSpectatorModeExt
 }
 assert.match(sharedLua, /flag = function\(value\)\s*return \(value == true or value == 1\) and 1 or 0\s*end,/);
 
-console.log(`Installed state holders (real Lua VM): PASS (${holderCases + textureCases + frameCases + stateHookCases} cases, ${caught} mutations caught)`);
+function startupFlagProgram(shared) {
+  const args = between(shared, "local hookArgument = {", "\nlocal provenanceCheckedNatives");
+  const deferred = between(shared, "function hookArgument.deferFlag(", "\nlocal observe = function(");
+  return String.raw`
+local originalType, originalPcall = type, pcall
+local isServer, wailsRuntimeStartedOnce, wailsRuntimeExportsReady = false, false, false
+local now, ped, player, blocked = 10, 100, 4, false
+local observed, workers = {}, {}
+local function PlayerPedId() return ped end
+local function PlayerId() return player end
+local function originalGetGameTimer() return now end
+local function clientCallerProvenance() return blocked and 'injected' or nil end
+local function originalCreateThread(callback) workers[#workers + 1] = coroutine.create(callback) end
+local function originalWait(ms) coroutine.yield(ms) end
+local originalExports = { Wails = { ObserveInstalledAction = function(_, name, detail, unmanaged)
+    observed[name] = { detail = detail, unmanaged = unmanaged }
+end } }
+${args}
+${deferred}
+local function defer(...) hookArgument.deferFlag(...) end
+local function flush()
+    wailsRuntimeExportsReady = true
+    for _, thread in ipairs(workers) do assert(coroutine.resume(thread)) end
+    assert(#workers == 1, 'one readiness worker per resource')
+end
+
+defer('SetEntityInvincible', 100, 1)
+defer('SetEntityInvincible', 100, 0)
+defer('SetEntityCanBeDamaged', 99, 0)
+defer('SetPlayerWeaponDamageModifier', 4, 8.0)
+defer('SetSuperJumpThisFrame', 4, true)
+blocked = true
+defer('SetPlayerInvincible', 4, true)
+blocked = false
+flush()
+assert(observed.SetEntityInvincible.detail == 0, 'pending off replaces pending on')
+assert(observed.SetPlayerWeaponDamageModifier.detail == 8.0, 'persistent damage setter reaches Wails')
+assert(observed.SetPlayerWeaponDamageModifier.unmanaged == false, 'provenance was checked when captured')
+assert(observed.SetEntityCanBeDamaged == nil, 'old ped is no longer the target')
+assert(observed.SetSuperJumpThisFrame == nil, 'frame state is never replayed')
+assert(observed.SetPlayerInvincible == nil, 'unmanaged setter is not replayed')
+
+workers, observed, wailsRuntimeExportsReady = {}, {}, false
+defer('SetPlayerInvincible', 4, true)
+now = now + 30001
+flush()
+assert(observed.SetPlayerInvincible == nil, 'expired startup state is never replayed')
+return 'ok:8'
+`;
+}
+const startupFlags = runLua(startupFlagProgram(sharedLua));
+assert.ok(startupFlags.ok, `startup flags failed: ${startupFlags.message}`);
+for (const [label, original, mutated] of [
+  ["startup accepts unmanaged flags", "if not ok or finding ~= nil then return end\n    hookArgument.pendingFlags", "if not ok then return end\n    hookArgument.pendingFlags"],
+  ["startup replays state on another target", "entry.target == currentTarget and ", ""],
+  ["startup replays expired state", "(now - entry.at) % 4294967296 <= 30000", "true"],
+]) {
+  assert.ok(sharedLua.includes(original), `startup flag mutation anchor missing: ${label}`);
+  assert.ok(!runLua(startupFlagProgram(sharedLua.replace(original, mutated))).ok, `mutation survived: ${label}`);
+  caught += 1;
+}
+
+console.log(`Installed state holders (real Lua VM): PASS (${holderCases + textureCases + frameCases + stateHookCases + Number(startupFlags.message.slice(3))} cases, ${caught} mutations caught)`);

@@ -4308,8 +4308,9 @@ assert.equal(observations.length, 0);
     } else {
       assert.equal(state.observations.length, 7, "client entity intents are not observed");
     }
-    assert.deepEqual([...state.records.keys()], ["weapon\0GiveWeaponToPed", "movement\0SetEntityCoords"],
-      "this performance change must not alter client or server throttle keys");
+    assert.deepEqual([...state.records.keys()], ["weapon\0GiveWeaponToPed",
+      isServer ? "movement\0SetEntityCoords\0" + 42 : "movement\0SetEntityCoords"],
+      "server movement throttles separately for each player");
     const beforeNonPlayer = state.wailsReads;
     runtime.GiveWeaponToPed(88, true);
     assert.equal(state.wailsReads, beforeNonPlayer, "non-player targets must still bypass observation");
@@ -4430,6 +4431,7 @@ assert.deepEqual(serverObservations.shift(), {
     IsDuplicityVersion: () => false,
     PlayerId: () => 5, PlayerPedId: () => 12,
     GetVehiclePedIsIn: (ped) => ped === 12 ? 31 : 0,
+    NetworkGetNetworkIdFromEntity: (entity) => entity + 100,
     GetEntityCoords: (entity) => entity === 31 ? [10, 20, 30] : entity === 32 ? { x: 1, y: 2, z: 3 } : null,
     SetEntityCoords: () => true, SetEntityCoordsNoOffset: () => true, SetPedCoordsKeepVehicle: () => true,
     SetPedIntoVehicle: () => true, TaskWarpPedIntoVehicle: () => true, StartPlayerTeleport: () => true,
@@ -4444,11 +4446,11 @@ assert.deepEqual(serverObservations.shift(), {
   clientMoves.TaskWarpPedIntoVehicle(12, 32, -1);
   clientMoves.StartPlayerTeleport(5, 11, 12, 13, 0, true, true, true);
   assert.deepEqual(plain(moves), [
-    ["SetEntityCoords", { x: 100.5, y: -200, z: 30 }],
-    ["SetEntityCoordsNoOffset", { x: 4, y: 5, z: 6 }],
-    ["SetPedCoordsKeepVehicle", { x: 7, y: 8, z: 9 }],
-    ["SetPedIntoVehicle", { x: 10, y: 20, z: 30 }],
-    ["TaskWarpPedIntoVehicle", { x: 1, y: 2, z: 3 }],
+    ["SetEntityCoords", { x: 100.5, y: -200, z: 30, vehicleNetId: 131 }],
+    ["SetEntityCoordsNoOffset", { x: 4, y: 5, z: 6, vehicleNetId: 131 }],
+    ["SetPedCoordsKeepVehicle", { x: 7, y: 8, z: 9, vehicleNetId: 131 }],
+    ["SetPedIntoVehicle", { x: 10, y: 20, z: 30, vehicleNetId: 131 }],
+    ["TaskWarpPedIntoVehicle", { x: 1, y: 2, z: 3, vehicleNetId: 132 }],
     ["StartPlayerTeleport", { x: 11, y: 12, z: 13 }],
   ]);
   moves.length = 0;
@@ -4458,7 +4460,7 @@ assert.deepEqual(serverObservations.shift(), {
   assert.deepEqual(plain(moves), [["SetEntityCoords", 12]],
     "a missing destination falls back to the target, which client.lua refuses as before");
 
-  // Server side the witness needs no destination; moving the player's vehicle grants its driver.
+  // Server position hints carry the destination for the affected player or driver.
   const serverMoves = [];
   let serverClock = 0;
   const serverMoveRuntime = {
@@ -4477,7 +4479,10 @@ assert.deepEqual(serverObservations.shift(), {
   serverMoveRuntime.SetEntityCoords(91, 1, 2, 3);
   serverMoveRuntime.SetEntityCoords(77, 4, 5, 6);
   serverMoveRuntime.SetEntityCoords(78, 7, 8, 9);
-  assert.deepEqual(serverMoves, [["SetEntityCoords", 42, undefined], ["SetEntityCoords", 42, undefined]]);
+  assert.deepEqual(plain(serverMoves), [
+    ["SetEntityCoords", 42, { x: 1, y: 2, z: 3 }],
+    ["SetEntityCoords", 42, { x: 4, y: 5, z: 6 }],
+  ]);
 
   // Same natives, same destination resolver as shared.lua.
   const luaResolvers = new Map();

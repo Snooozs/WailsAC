@@ -2225,6 +2225,11 @@ local vehicleStateDetail = function(vehicle, value)
 end
 
 local hookArgument = {
+    startupFlags = {
+        SetEntityInvincible = true, SetEntityCanBeDamaged = true, SetPlayerInvincible = true,
+        SetPlayerWeaponDamageModifier = true, SetPlayerMeleeWeaponDamageModifier = true,
+    },
+    pendingFlags = {},
     first = function(value) return value end,
     second = function(_, value) return value end,
     third = function(_, _, value) return value end,
@@ -2305,8 +2310,45 @@ local function sendObservation(action, nativeName, target, detail)
     end)
 end
 
+function hookArgument.deferFlag(nativeName, target, detail)
+    if isServer or wailsRuntimeStartedOnce or not hookArgument.startupFlags[nativeName]
+        or originalType(clientCallerProvenance) ~= 'function' or originalType(originalCreateThread) ~= 'function'
+        or originalType(originalWait) ~= 'function' or originalType(originalGetGameTimer) ~= 'function'
+    then
+        return
+    end
+    local ok, finding = originalPcall(clientCallerProvenance, nativeName, false)
+    if not ok or finding ~= nil then return end
+    hookArgument.pendingFlags[nativeName] = { target = target, detail = detail, at = originalGetGameTimer() }
+    if hookArgument.waitingFlags then return end
+    hookArgument.waitingFlags = true
+    originalCreateThread(function()
+        for _ = 1, 120 do
+            if wailsRuntimeExportsReady then break end
+            originalWait(250)
+        end
+        hookArgument.waitingFlags = false
+        local pending = hookArgument.pendingFlags
+        hookArgument.pendingFlags = {}
+        if not wailsRuntimeExportsReady then return end
+        local now, ped, player = originalGetGameTimer(), PlayerPedId(), PlayerId()
+        for name, entry in pairs(pending) do
+            local currentTarget = (name == 'SetEntityInvincible' or name == 'SetEntityCanBeDamaged') and ped or player
+            if entry.target == currentTarget and (now - entry.at) % 4294967296 <= 30000 then
+                originalPcall(function()
+                    originalExports.Wails:ObserveInstalledAction(name, entry.detail, false)
+                end)
+            end
+        end
+    end)
+end
+
 local observe = function(action, nativeName, target, detail)
-    if not wailsRuntimeExportsReady then return end
+    if not wailsRuntimeExportsReady then
+        hookArgument.deferFlag(nativeName, target, detail)
+        return
+    end
+    hookArgument.pendingFlags[nativeName] = nil
     local now = GetGameTimer()
     if action ~= 'entity' then
         local observationKey = action .. '\0' .. nativeName
@@ -2412,16 +2454,24 @@ local entityModel = function(entity)
     return GetEntityModel(entity)
 end
 
-local coordinateDestination = function(_, x, y, z)
+local coordinateDestination = function(entity, x, y, z)
     x, y, z = tonumber(x), tonumber(y), tonumber(z)
-    if isServer or not x or not y or not z then return nil end
-    return { x = x, y = y, z = z }
+    if not x or not y or not z then return nil end
+    local detail = { x = x, y = y, z = z }
+    if not isServer and type(GetVehiclePedIsIn) == 'function' then
+        local ped = PlayerPedId()
+        local vehicle = GetVehiclePedIsIn(ped, false)
+        if vehicle ~= 0 and (entity == ped or entity == vehicle) then
+            detail.vehicleNetId = vehicleStateDetail(vehicle).entityNetId
+        end
+    end
+    return detail
 end
 local vehicleDestination = function(_, vehicle)
-    if isServer or type(GetEntityCoords) ~= 'function' or not vehicle or vehicle == 0 then return nil end
+    if type(GetEntityCoords) ~= 'function' or not vehicle or vehicle == 0 then return nil end
     local ok, coords = pcall(GetEntityCoords, vehicle)
     if not ok or coords == nil then return nil end
-    return { x = coords.x, y = coords.y, z = coords.z }
+    return { x = coords.x, y = coords.y, z = coords.z, vehicleNetId = vehicleStateDetail(vehicle).entityNetId }
 end
 installHook('SetPedCoordsKeepVehicle', 'movement', playerPedTarget, coordinateDestination)
 for _, nativeName in ipairs({ 'SetPedIntoVehicle', 'TaskWarpPedIntoVehicle' }) do
@@ -2724,7 +2774,8 @@ if not isServer then
     -- value inside a second stops here, ahead of the observation path: scripts call these in loops.
     local steadySeen = {}
     local function steady(key, target, value)
-        if not target or not wailsRuntimeExportsReady then return nil end
+        if not target then return nil end
+        if not wailsRuntimeExportsReady then return hookArgument.startupFlags[key] and target or nil end
         local now = originalGetGameTimer()
         local seen = steadySeen[key]
         if seen and seen.target == target and seen.value == value and now >= seen.at and now - seen.at < 1000 then
